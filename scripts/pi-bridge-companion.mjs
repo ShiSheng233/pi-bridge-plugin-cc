@@ -2,12 +2,16 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { modelCatalog, selectionFor, withModelOverride } from './models.mjs';
-import { getReview } from './review.mjs';
+import { markReviewComplete, reviewFingerprint } from './claude-hooks.mjs';
+import { cancelJob, listJobs, ownerContext, reapOrphanJob, withJob } from './jobs.mjs';
+import { getReview, getReviewSize } from './review.mjs';
 import { manageRoles, splitRole } from './roles.mjs';
 import { withRpc } from './rpc.mjs';
 import { listSessions, withSession } from './state.mjs';
+import { withTranscript } from './transcript.mjs';
 
 const exec = promisify(execFile);
 const supported = ['pi', 'omp'];
@@ -18,12 +22,15 @@ const usage = `pi-bridge
   agents refresh
   agents remove NAME
   models [pi|omp] [--limit N] [--json] QUERY
+  status [JOB_ID] [--json]
+  cancel JOB_ID [--json]
   sessions [--all] [--backend pi|omp] [--limit N] [--json] [filter]
   resume ID [--model PROVIDER/ID] [--thinking LEVEL] [--json] <follow-up.txt
-  task --backend pi|omp [--role NAME] [--write] [--resume ID] [--model PROVIDER/ID] [--thinking LEVEL] [--json] <task.txt
+  task [--backend pi|omp] [--role NAME] [--write] [--resume ID] [--model PROVIDER/ID] [--thinking LEVEL] [--with-transcript] [--json] <task.txt
   review [--backend pi|omp] [--role BACKEND:ROLE] [--base REF] [--adversarial] [--model PROVIDER/ID] [--thinking LEVEL] [--json] <focus.txt
+  review-size [--base REF] [--json]
 
-Sessions, resume, task and review accept --state-dir PATH.`;
+Status, cancel, sessions, resume, task and review accept --state-dir PATH.`;
 
 async function version(binary, signal) {
   try {
@@ -70,17 +77,48 @@ const backendsOptions = { backend: { type: 'string' }, json: { type: 'boolean' }
 const stateOptions = { 'state-dir': { type: 'string' }, json: { type: 'boolean' } };
 const modelOptions = { model: { type: 'string' }, thinking: { type: 'string' } };
 
-async function main(operation, args, signal) {
-  const cwd = await realpath(process.cwd());
+export async function runOperation(operation, args, {
+  cwd: directory = process.cwd(), prompt: suppliedPrompt, signal = new AbortController().signal,
+  owner = process.env.PI_BRIDGE_CC_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID,
+  readOnly = false, onProgress, onJobStarted,
+} = {}) {
+  signal.throwIfAborted();
+  const cwd = await realpath(directory);
+  const input = activeSignal => suppliedPrompt ?? readPrompt(activeSignal);
+  async function job(root, run) {
+    const ownerState = await ownerContext({ root, owner });
+    const forceReadOnly = readOnly || ownerState.readOnly || process.env.PI_BRIDGE_CC_READ_ONLY === '1';
+    return withJob({ root, owner, operation, cwd, signal, onJobStarted }, async active => {
+      const progress = (value, message) => onProgress?.({ progress: value, total: 4, message, jobId: active.id });
+      progress(0, `Preparing pi-bridge ${operation}`);
+      const lease = { root, owner, jobId: active.id, recover: stale => reapOrphanJob({ root, ...stale }) };
+      const result = await run({ ...active, progress, lease, forceReadOnly, transcriptPath: ownerState.transcriptPath });
+      progress(4, `pi-bridge ${operation} complete`);
+      return result;
+    });
+  }
   function load(backend) {
     return backend === 'pi' ? import('./backends/pi.mjs') : import('./backends/omp.mjs');
   }
-  function context(backend, stateDir, innerSignal = signal, workspace = cwd, override) {
-    return { cwd: workspace, stateDir, signal: innerSignal, rpc: (argv, callback) => withRpc(backend, argv, { cwd: workspace, signal: innerSignal },
-      rpc => override ? withModelOverride(rpc, { ...override, signal: innerSignal }, () => callback(rpc)) : callback(rpc)) };
+  function context(backend, stateDir, innerSignal = signal, workspace = cwd, override, activity = {}) {
+    return { cwd: workspace, stateDir, signal: innerSignal, onBackendAbort: activity.onBackendAbort,
+      rpc: (argv, callback) => withRpc(backend, argv, { cwd: workspace, signal: innerSignal,
+        onSpawn: activity.onBackend, abortGrace: activity.abortGrace }, rpc => {
+        if (onProgress) {
+          let events = 0;
+          rpc.onFrame(frame => {
+            if ((frame.type === 'agent_start' || frame.type === 'tool_execution_start') && events < 10) {
+              activity.progress?.(2 + ++events / 10, `${backend} is working`);
+            }
+          });
+        }
+        return override ? withModelOverride(rpc, { ...override, signal: innerSignal }, () => callback(rpc)) : callback(rpc);
+      }) };
   }
 
-  async function runSession({ stateDir, cwd: workspace, backend, role, readOnly, resumeToken }, prompt, values) {
+  async function runSession({ stateDir, cwd: workspace, backend, role, readOnly, resumeToken }, prompt, values, active) {
+    const { signal, progress, forceReadOnly } = active;
+    progress(1, `Checking ${backend} availability`);
     if (await version(backend, signal) === null) throw new Error(`${backend} is not on PATH. Run /pi-bridge:setup for availability.`);
     const { model, thinking } = selectionFor(backend, values);
     if (role && (model !== undefined || thinking !== undefined)) {
@@ -89,8 +127,10 @@ async function main(operation, args, signal) {
       if (thinking === 'auto') throw new Error('Named OMP roles use an explicit thinking level with --model.');
     }
     const adapter = await load(backend);
-    const ctx = context(backend, stateDir, signal, workspace, role ? undefined : { model, thinking });
-    return adapter.run({ ...ctx, prompt, role, readOnly, resumeToken, model, thinking });
+    progress(2, `Running ${backend}${role ? `:${role}` : ''}`);
+    const ctx = context(backend, stateDir, signal, workspace, role ? undefined : { model, thinking },
+      backend === 'pi' && role ? { ...active, abortGrace: 5500 } : active);
+    return adapter.run({ ...ctx, prompt, role, readOnly: Boolean(readOnly || forceReadOnly), resumeToken, model, thinking });
   }
 
   async function list(backend) {
@@ -147,6 +187,30 @@ async function main(operation, args, signal) {
     return manageRoles({ operation: action, value, alias: values.as, cwd, list });
   }
 
+  if (operation === 'status' || operation === 'cancel') {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: stateOptions });
+    const [id] = positionals;
+    if (positionals.length > 1) throw new Error('Specify at most one job ID.');
+    const scope = { root: values['state-dir'], owner, id };
+    if (operation === 'cancel') {
+      const result = await cancelJob(scope);
+      return values.json ? JSON.stringify(result, null, 2) : `${result.id}  ${result.status}`;
+    }
+    const jobs = await listJobs(scope);
+    if (values.json) return JSON.stringify({ jobs }, null, 2);
+    return jobs.map(item => `${item.id}  ${item.status}  ${item.operation}  ${item.startedAt}` +
+      (item.sessionId ? `\n  pi-bridge session: ${item.sessionId}` : '') + (item.error ? `\n  ${item.error}` : '')).join('\n') ||
+      'No matching pi-bridge jobs for this Claude Code session.';
+  }
+
+  if (operation === 'review-size') {
+    const { values } = parseArgs({ args, options: { base: { type: 'string' }, json: { type: 'boolean' } } });
+    const size = await getReviewSize({ cwd, base: values.base, signal });
+    if (values.json) return JSON.stringify(size, null, 2);
+    if (!size.hasChanges) return 'No changes in the requested review scope.';
+    return `${size.files} path(s) in scope, ${size.untrackedFiles} untracked. ${size.shortstat}\n${size.status}`.trimEnd();
+  }
+
   if (operation === 'sessions') {
     const { values, positionals } = parseArgs({ args, allowPositionals: true,
       options: { ...stateOptions, ...backendsOptions, all: { type: 'boolean' }, limit: { type: 'string' } } });
@@ -160,17 +224,21 @@ async function main(operation, args, signal) {
   if (operation === 'resume') {
     const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { ...stateOptions, ...modelOptions } });
     if (positionals.length !== 1) throw new Error('Specify one session ID from /pi-bridge:sessions.');
-    const prompt = await readPrompt(signal);
-    if (!prompt.trim()) throw new Error('Pass the follow-up message on stdin.');
-    const result = await withSession({ root: values['state-dir'], id: positionals[0], useSavedTarget: true }, async target => {
-      const workspace = await realpath(target.cwd).catch(error => {
-        if (error.code === 'ENOENT') throw new Error(`The saved worktree no longer exists: ${target.cwd}`);
-        throw error;
+    const root = values['state-dir'];
+    return job(root, async active => {
+      const prompt = await input(active.signal);
+      if (!prompt.trim()) throw new Error('Pass the follow-up message on stdin.');
+      const result = await withSession({ ...active.lease, id: positionals[0], useSavedTarget: true }, async target => {
+        const workspace = await realpath(target.cwd).catch(error => {
+          if (error.code === 'ENOENT') throw new Error(`The saved worktree no longer exists: ${target.cwd}`);
+          throw error;
+        });
+        if (workspace !== target.cwd) throw new Error(`The saved worktree path now resolves elsewhere: ${target.cwd}`);
+        return runSession(target, prompt, values, active);
       });
-      if (workspace !== target.cwd) throw new Error(`The saved worktree path now resolves elsewhere: ${target.cwd}`);
-      return runSession(target, prompt, values);
+      await active.onSession?.(result.id);
+      return resultText(result, values.json);
     });
-    return resultText(result, values.json);
   }
 
   if (operation === 'models') {
@@ -205,7 +273,7 @@ async function main(operation, args, signal) {
   const { values } = parseArgs({ args, options: {
     ...stateOptions, ...backendsOptions, ...modelOptions, role: { type: 'string' },
     ...(review ? { base: { type: 'string' }, adversarial: { type: 'boolean' } } : {
-      write: { type: 'boolean' }, resume: { type: 'string' },
+      write: { type: 'boolean' }, resume: { type: 'string' }, 'with-transcript': { type: 'boolean' },
     }),
   } });
   let backend = values.backend;
@@ -216,42 +284,94 @@ async function main(operation, args, signal) {
     backend = target.backend;
     role = target.role;
   }
-  if (!backend && !review) throw new Error('task requires --backend pi or omp.');
+  if (!backend && !review && (role || values.resume)) throw new Error('Specify --backend when using task with --role or --resume.');
   if (backend && !supported.includes(backend)) throw new Error(`Unknown backend ${backend}. Choose pi or omp.`);
-  const input = await readPrompt(signal);
-  const prompt = review ? await getReview({ cwd, base: values.base, focus: input.trim(), adversarial: values.adversarial, signal }) : input;
-  if (review && prompt === null) {
-    const text = 'No changes in the requested review scope.';
-    return values.json ? JSON.stringify({ text }, null, 2) : text;
-  }
-  if (!prompt.trim()) throw new Error('Pass the delegated task on stdin.');
-  if (!backend) backend = await version('pi', signal) === null ? 'omp' : 'pi';
-  const readOnly = !values.write;
-  const title = review ? `Review${values.base ? ` against ${values.base}` : ''}${values.adversarial ? ' (adversarial)' : ''}`
-    : prompt.trim().split(/\r?\n/u, 1)[0].slice(0, 100).replace(/[\p{Cc}]/gu, ' ');
-  const result = await withSession({ root: values['state-dir'], id: values.resume, cwd, backend, role, readOnly, title },
-    target => runSession(target, prompt, values));
-  return resultText(result, values.json);
+  const root = values['state-dir'];
+  return job(root, async active => {
+    const { signal } = active;
+    const request = await input(signal);
+    const reviewedFingerprint = review && owner && !values.base ? await reviewFingerprint({ cwd, signal }) : undefined;
+    const prompt = review ? await getReview({ cwd, base: values.base, focus: request.trim(), adversarial: values.adversarial, signal }) : request;
+    if (review && prompt === null) {
+      const text = 'No changes in the requested review scope.';
+      return values.json ? JSON.stringify({ text }, null, 2) : text;
+    }
+    if (!prompt.trim()) throw new Error('Pass the delegated task on stdin.');
+    const delegatedPrompt = values['with-transcript'] ? await withTranscript(prompt,
+      active.transcriptPath || process.env.PI_BRIDGE_CC_TRANSCRIPT_PATH) : prompt;
+    if (!backend) backend = await version('pi', signal) === null ? 'omp' : 'pi';
+    const readOnly = !values.write || Boolean(!values.resume && active.forceReadOnly);
+    const title = review ? `Review${values.base ? ` against ${values.base}` : ''}${values.adversarial ? ' (adversarial)' : ''}`
+      : prompt.trim().split(/\r?\n/u, 1)[0].slice(0, 100).replace(/[\p{Cc}]/gu, ' ');
+    const result = await withSession({ ...active.lease, id: values.resume, cwd, backend, role, readOnly, title },
+      target => runSession(target, delegatedPrompt, values, active));
+    await active.onSession?.(result.id);
+    if (reviewedFingerprint) await markReviewComplete({ root, owner, cwd, signal, reviewedFingerprint });
+    return resultText(result, values.json);
+  });
 }
 
-const [operation = '--help', ...args] = process.argv.slice(2);
-if (operation === '--help' || operation === '-h') {
-  console.log(usage);
-} else {
+const quickOperations = new Set(['status', 'cancel', 'sessions']);
+
+function quickArguments(text) {
+  const args = [];
+  let word = '';
+  let started = false;
+  let quote;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (character === '\\' && quote !== "'") {
+      if (++index === text.length) throw new Error('Incomplete escape in command arguments.');
+      word += text[index];
+    } else if (quote) {
+      if (character === quote) quote = undefined;
+      else word += character;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (/\s/u.test(character)) {
+      if (started) args.push(word);
+      word = '';
+      started = false;
+      continue;
+    } else {
+      word += character;
+    }
+    started = true;
+  }
+  if (quote) throw new Error('Unclosed quote in command arguments.');
+  if (started) args.push(word);
+  return args;
+}
+
+async function cli() {
+  let [operation = '--help', ...args] = process.argv.slice(2);
+  if (operation === '--help' || operation === '-h') {
+    console.log(usage);
+    return;
+  }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('pi-bridge task timed out after 9 minutes.')), 9 * 60 * 1000);
-  timeout.unref();
+  const owner = process.env.PI_BRIDGE_CC_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID;
   function stop() { controller.abort(new Error('pi-bridge task cancelled.')); }
   for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(name, stop);
   process.stdout.on('error', stop);
   process.stdout.once('close', stop);
   try {
-    console.log(await main(operation, args, controller.signal));
+    if (operation === 'quick') {
+      if (args.length !== 1 || !quickOperations.has(args[0])) throw new Error('Invalid quick command.');
+      [operation] = args;
+      args = quickArguments(await readPrompt(controller.signal));
+    }
+    const onJobStarted = !process.argv.includes('--json') ? id => console.error(`pi-bridge job: ${id}`) : undefined;
+    console.log(await runOperation(operation, args, { signal: controller.signal, owner, onJobStarted }));
   } catch (error) {
     console.error(`pi-bridge: ${error.message}`);
     process.exitCode = 1;
   } finally {
-    clearTimeout(timeout);
     for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.removeListener(name, stop);
   }
 }
+
+const entry = process.argv[1] && await realpath(process.argv[1]).catch(error => {
+  if (error.code !== 'ENOENT') throw error;
+});
+if (entry && import.meta.url === pathToFileURL(entry).href) await cli();

@@ -13,7 +13,7 @@ async function settleWithin(promise, ms) {
   }
 }
 
-export async function withRpc(binary, args, { cwd, signal }, callback) {
+export async function withRpc(binary, args, { cwd, signal, onSpawn, abortGrace = 500 }, callback) {
   signal.throwIfAborted();
   const child = spawn(binary, args, {
     cwd,
@@ -132,13 +132,17 @@ export async function withRpc(binary, args, { cwd, signal }, callback) {
   }
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    work = Promise.resolve().then(() => callback(rpc));
+    work = Promise.resolve().then(async () => {
+      if (onSpawn) await onSpawn(child.pid);
+      signal.throwIfAborted();
+      return callback(rpc);
+    });
     return await Promise.race([work, stopped]);
   } finally {
     signal.removeEventListener('abort', cancel);
     if (signal.aborted) {
       // Give RPC abort and adapter cleanup a bounded interval before signaling the process group.
-      await settleWithin(work.catch(() => {}), 500);
+      await settleWithin(work.catch(() => {}), abortGrace);
     }
     fail(new Error(`${binary} RPC session closed`));
     child.stdin.end();

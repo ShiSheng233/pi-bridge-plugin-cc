@@ -2,12 +2,18 @@
 name: delegate
 description: Internal execution contract for pi-bridge subagents.
 user-invocable: false
+allowed-tools: Bash(node:*)
+argument-hint: '[--model PROVIDER/ID] [--thinking LEVEL] [--write] [--with-transcript] task'
 ---
 
-Use one foreground Bash call with a 600000 ms timeout to pass the complete assignment to the selected backend. Replace `BACKEND` with the configured backend. For an imported specialist, add `--role 'ROLE'` using its configured name. For a generic agent, add `--role` only when the user explicitly selects a named role for that backend. Shell-quote every argument as a literal. Choose a single-quoted here-document delimiter that does not occur on any line of the task. Keep the current working directory.
+Run one Bash call in the current working directory with a 600000 ms timeout. Keep it in the foreground so this subagent can return the result. If Claude Code moves the command to the background, stay active until it finishes. Use the bridge job ID from the command output and the companion's `status` command to check for completion. Then read the reported output file and return the result.
+
+Replace `BACKEND` with the configured backend. For an imported specialist, add `--role 'ROLE'` using its configured name. For a generic agent, add `--role` only when the user explicitly selects a named role for that backend. Shell-quote every argument as a literal. Choose a single-quoted here-document delimiter that does not occur on any line of the task. Keep the current working directory.
+
+If the assignment requests the current Claude Code transcript, add `--with-transcript` before the here-document. The companion reads the owner's transcript path or `PI_BRIDGE_CC_TRANSCRIPT_PATH`; if it reports that no transcript is available, return that error instead of writing a conversation summary.
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" task --state-dir "${CLAUDE_PLUGIN_DATA}" --backend BACKEND <<'PI_BRIDGE_TASK_EOF'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" task --backend BACKEND <<'PI_BRIDGE_TASK_EOF'
 The full delegated task, including context, constraints, relevant files and acceptance conditions.
 PI_BRIDGE_TASK_EOF
 ```

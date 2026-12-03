@@ -185,6 +185,7 @@ async function runNamed(ctx, key, token) {
   };
   const abortFile = join(bridgeDir, `${id}.abort`);
   const replyFile = join(bridgeDir, `${id}.json`);
+  await ctx.onBackendAbort?.(abortFile);
   if (ctx.signal.aborted) throw ctx.signal.reason;
   const onAbort = () => { try { writeFileSync(abortFile, 'abort\n'); } catch { /* teardown follows anyway */ } };
   ctx.signal.addEventListener('abort', onAbort, { once: true });
@@ -212,7 +213,7 @@ async function runNamed(ctx, key, token) {
           ...(reply.runId ? { resumeToken: { v: 1, kind: 'named', sessionId: key, runId: reply.runId } } : {}),
         };
       } finally {
-        if (ctx.signal.aborted) await readReply(replyFile, AbortSignal.timeout(450)).catch(() => {});
+        if (ctx.signal.aborted) await readReply(replyFile, AbortSignal.timeout(5500)).catch(() => {});
       }
     });
   } finally {

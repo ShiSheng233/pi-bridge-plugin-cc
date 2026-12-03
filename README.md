@@ -18,17 +18,19 @@ To install from the GitHub marketplace, run these in Claude Code:
 /plugin marketplace add shisheng233/pi-bridge-plugin-cc
 /plugin install pi-bridge@pi-bridge-marketplace
 /reload-plugins
-/pi-bridge:setup
 ```
 
-Setup probes the installed binaries and role discovery without sending a model prompt. Provider login is configured in Pi or OMP.
+Claude Code reports backend availability and up to five resumable sessions when the conversation starts. Run `/pi-bridge:setup` for a deeper RPC and role-discovery check. Provider login is configured in Pi or OMP.
 
 ## Delegate
 
 - Ask Claude to use `pi-bridge:pi` or `pi-bridge:omp`, or type `@agent-pi-bridge:pi` or `@agent-pi-bridge:omp`.
 - Delegate the goal, constraints and relevant files. Investigation uses a restricted read-only tool set. Ask for implementation explicitly to enable the backend's normal tools.
 - To continue, ask Claude to follow up with the same agent. The wrapper uses the earlier `pi-bridge session` ID. If several runs match, provide the ID from the desired result. A continuation keeps its original worktree, backend, role and write mode.
-- Use Claude Code's native subagent controls for background work and cancellation. The bridge holds the backend open until completion or cancellation and applies a nine-minute timeout per call.
+- Claude Code owns background execution and cancellation. Use `/pi-bridge:status` to see jobs for the current Claude conversation and `/pi-bridge:cancel JOB_ID` to stop one. Job IDs identify runs. Session IDs identify resumable backend conversations.
+- Use `--background` on `/pi-bridge:review`, `/pi-bridge:task`, or `/pi-bridge:resume` to launch a native background Bash job. In Claude Code 2.1.334, `status`, `cancel`, and `sessions` can run directly without a model turn when plugin mods are enabled.
+- Use `/pi-bridge:task --with-transcript` to include a recent excerpt of the active Claude Code conversation in the backend prompt. This opt-in forwards user and assistant text and text tool results. The selected backend provider receives the excerpt with the task.
+- Plan mode restricts bridge tasks and continuations to read-only tools. A writable named OMP conversation must be resumed outside plan mode or replaced by a new read-only task.
 
 ## Find and resume a conversation
 
@@ -39,6 +41,8 @@ Setup probes the installed binaries and role discovery without sending a model p
 ```
 
 The history is shared across Claude Code sessions using the same plugin data directory. By default it lists the latest 20 resumable conversations for the current working directory. `--all` includes other directories, and the filter matches the ID, role, backend, worktree path or saved task title. New task records include the first line of the request, up to 100 characters. Older records without titles still appear and can be resumed by ID. Resume runs from the original working directory and keeps the backend, role and read/write mode.
+
+Claude Code restores the session IDs used in the conversation after context compaction. When the Claude conversation ends, pi-bridge cancels its jobs and releases their locks. Saved conversations remain available for `/pi-bridge:resume`.
 
 ## Choose a model for one delegation
 
@@ -85,7 +89,13 @@ Pi roles used for read-only analysis must use the native Pi runner and declare o
 
 By default, review includes staged changes, unstaged changes, and untracked files that Git does not ignore. `--base REF` reviews the working tree against the merge base of `HEAD` and `REF`, and includes untracked paths. Choose `--adversarial` for a review focused on assumptions and failure paths. Generic review uses Pi when available, or OMP otherwise. The bridge limits review prompts to 256 KiB of Git change data.
 
+Use `--wait` or `--background` to select how a review runs. Without either flag, Claude Code estimates the scope from Git status and shortstat and recommends one of the two modes. After a turn changes code, the review gate asks for a working-tree review before completing the turn. A successful review covers the snapshot it received, so subsequent changes can trigger the gate again.
+
 The read-only tool policy is applied in the backend process. It limits the tools exposed to the delegated model. Filesystem access still follows the process's OS permissions and any Claude Code sandbox that applies to Bash.
+
+## MCP tools
+
+The plugin registers a local `pi-bridge` MCP server. Claude Code can call `pi_bridge_task`, `pi_bridge_resume`, `pi_bridge_sessions`, `pi_bridge_review`, and `pi_bridge_models` with structured inputs. The server emits progress notifications for clients that request them. Completed runs expose their output and job log as MCP resources. Use Claude Code's `@` menu to attach a resource. Clients that support MCP elicitation can prompt for missing execution choices.
 
 ## Direct CLI
 
@@ -97,11 +107,11 @@ node scripts/pi-bridge-companion.mjs task --backend pi --write <task.txt
 node scripts/pi-bridge-companion.mjs review --backend pi --base main </dev/null
 ```
 
-The direct CLI accepts `--state-dir` on `sessions`, `resume`, `task`, and `review`. Claude Code passes its plugin data directory automatically. Direct calls otherwise use `PI_BRIDGE_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/pi-bridge`. `resume ID` loads the saved backend and working directory. `task --resume ID` is available when you want to supply that target explicitly. Use `--json` for machine-readable model catalogs, history and results. If a hard kill leaves a `running.lock`, check that the PID recorded in that file is gone before removing the stale lock.
+The direct CLI accepts `--state-dir` on `status`, `cancel`, `sessions`, `resume`, `task`, and `review`. Claude Code passes its plugin data directory automatically. Direct calls otherwise use `PI_BRIDGE_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/pi-bridge`. `resume ID` loads the saved backend and working directory. `task --resume ID` is available when you want to supply that target explicitly. Use `--json` for machine-readable job status, model catalogs, history and results. If a worker dies while holding a lock, the bridge checks the recorded process before reclaiming the lock.
 
 ## Script architecture
 
-Like [codex-plugin-cc](https://github.com/openai/codex-plugin-cc), pi-bridge has one companion script for both native subagents and slash commands. The Markdown entry points forward intent and task text to `scripts/pi-bridge-companion.mjs`. It dispatches commands to the runtime, review, session and model modules. Backend adapters own role discovery, launch flags, and completion semantics.
+The native subagents, slash commands and MCP server share the companion's operations. Backend adapters own role discovery, launch flags and completion semantics.
 
 Claude Code owns the outer background job. Each companion invocation owns its backend process, and the persisted record identifies the backend conversation for future turns.
 
@@ -109,5 +119,5 @@ Claude Code owns the outer background job. Each companion invocation owns its ba
 
 ```sh
 claude plugin validate . --strict
-node --test test/bridge.test.mjs
+node --test test/*.test.mjs
 ```
