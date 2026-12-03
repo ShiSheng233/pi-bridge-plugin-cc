@@ -1,0 +1,12 @@
+{
+  "name": "pi-bridge-marketplace",
+  "owner": { "name": "pi-bridge contributors" },
+  "description": "Claude Code plugins for delegating to local Pi and Oh My Pi sessions.",
+  "plugins": [
+    {
+      "name": "pi-bridge",
+      "source": "./",
+      "description": "Use local Pi and Oh My Pi as Claude Code subagents."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "pi-bridge",
+  "version": "0.1.0",
+  "author": { "name": "pi-bridge contributors" },
+  "description": "Delegate Claude Code subagent work to local Pi and Oh My Pi sessions and their named specialists."
+}
