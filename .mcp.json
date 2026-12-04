@@ -3,7 +3,11 @@
     "pi-bridge": {
       "type": "stdio",
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp-server.mjs"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp-server.mjs"],
+      "env": {
+        "PI_BRIDGE_DEFAULT_BACKEND": "${user_config.default_backend}",
+        "PI_BRIDGE_REVIEW_EXECUTION": "${user_config.review_execution}"
+      }
     }
   }
 }

@@ -314,6 +314,35 @@ test('elicitation fills missing task choices only when the client advertises sup
   assert.equal(calls[1].options.readOnly, true);
 });
 
+test('configured task and review defaults yield to explicit selectors and execution mode', async t => {
+  const calls = [];
+  const { server, frames } = await harness(t, {
+    defaultBackend: 'omp', reviewExecution: 'background',
+    runOperation: async (operation, args, options) => {
+      calls.push({ operation, args });
+      options.onJobStarted(CLI_JOB);
+      return JSON.stringify({ sessionId: SESSION, text: 'done' });
+    },
+  });
+  await initialize(server, { elicitation: true });
+
+  await callTool(server, 62, 'pi_bridge_task', { prompt: 'Inspect', write: false, background: false });
+  await callTool(server, 63, 'pi_bridge_task', { prompt: 'Inspect explicitly', backend: 'pi', write: false, background: false });
+  await callTool(server, 64, 'pi_bridge_review', { sessionId: OWNER });
+  await callTool(server, 65, 'pi_bridge_review', { role: 'pi:reviewer', background: false, sessionId: OWNER });
+  await callTool(server, 66, 'pi_bridge_resume', { prompt: 'Follow up', resume: SESSION });
+
+  assert.deepEqual(calls, [
+    { operation: 'task', args: ['--json', '--backend', 'omp'] },
+    { operation: 'task', args: ['--json', '--backend', 'pi'] },
+    { operation: 'review', args: ['--json', '--backend', 'omp'] },
+    { operation: 'review', args: ['--json', '--role', 'pi:reviewer'] },
+    { operation: 'resume', args: ['--json', SESSION] },
+  ]);
+  assert.equal(response(frames, 64).result.structuredContent.jobId, CLI_JOB);
+  assert.equal(response(frames, 65).result.structuredContent.sessionId, SESSION);
+});
+
 test('background tasks return the registered job and resource links while the run continues', async t => {
   const gate = deferred();
   let outbound;

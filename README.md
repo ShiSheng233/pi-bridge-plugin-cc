@@ -22,6 +22,15 @@ To install from the GitHub marketplace, run these in Claude Code:
 
 Claude Code reports backend availability and up to five resumable sessions when the conversation starts. Run `/pi-bridge:setup` for a deeper RPC and role-discovery check. Provider login is configured in Pi or OMP.
 
+## Configuration
+
+Set these pi-bridge options in Claude Code's `/config`, then run `/reload-plugins`. The option pickers require Claude Code 2.1.271 or later. Claude Code 2.1.334 fixed substitution of declared defaults into skills.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| **Default backend** (`default_backend`) | `auto` | Use `pi`, `omp`, or automatic detection for new tasks and reviews. Auto prefers Pi when available and falls back to OMP. MCP tasks can ask the caller to choose when using auto. An explicit backend or role takes precedence. Continuing a conversation uses its saved backend. |
+| **Review execution** (`review_execution`) | `ask` | Choose `wait` or `background` to set the default review execution mode. `ask` prompts in `/pi-bridge:review` and waits in the MCP tool. Explicit `--wait`, `--background`, or MCP `background` values take precedence. |
+
 ## Delegate
 
 - Ask Claude to use `pi-bridge:pi` or `pi-bridge:omp`, or type `@agent-pi-bridge:pi` or `@agent-pi-bridge:omp`.
@@ -87,9 +96,9 @@ Pi roles used for read-only analysis must use the native Pi runner and declare o
 /pi-bridge:review --role omp:reviewer --adversarial Check recovery paths.
 ```
 
-By default, review includes staged changes, unstaged changes, and untracked files that Git does not ignore. `--base REF` reviews the working tree against the merge base of `HEAD` and `REF`, and includes untracked paths. Choose `--adversarial` for a review focused on assumptions and failure paths. Generic review uses Pi when available, or OMP otherwise. The bridge limits review prompts to 256 KiB of Git change data.
+By default, review includes staged changes, unstaged changes, and untracked files that Git does not ignore. `--base REF` reviews the working tree against the merge base of `HEAD` and `REF`, and includes untracked paths. Choose `--adversarial` for a review focused on assumptions and failure paths. The bridge limits review prompts to 256 KiB of Git change data.
 
-Use `--wait` or `--background` to select how a review runs. Without either flag, Claude Code estimates the scope from Git status and shortstat and recommends one of the two modes.
+With **Review execution** set to `ask` and no explicit mode flag, `/pi-bridge:review` estimates the scope from Git status and shortstat, then asks whether to wait or run in the background.
 
 Automatic end-of-turn review is off by default. To enable it, turn on **Automatic review** (`auto_review`) for pi-bridge in Claude Code's `/config`, then run `/reload-plugins`. This option requires Claude Code mods and access to classic hook events. After a turn changes code, the hook asks for a working-tree review before Claude finishes the turn. A successful review covers the snapshot it received, so subsequent changes can trigger another review. Run `/pi-bridge:review` whenever you want a manual review.
 

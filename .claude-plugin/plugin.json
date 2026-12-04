@@ -9,6 +9,20 @@
       "title": "Automatic review",
       "description": "Require a pi-bridge review before finishing a turn that changed code.",
       "default": false
+    },
+    "default_backend": {
+      "type": "string",
+      "title": "Default backend",
+      "description": "Backend for tasks and reviews without an explicit backend or role. Auto prefers Pi and falls back to Oh My Pi.",
+      "options": ["auto", "pi", "omp"],
+      "default": "auto"
+    },
+    "review_execution": {
+      "type": "string",
+      "title": "Review execution",
+      "description": "Default execution mode for reviews. Ask prompts in the review command and waits in the MCP tool.",
+      "options": ["ask", "wait", "background"],
+      "default": "ask"
     }
   }
 }

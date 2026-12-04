@@ -17,6 +17,7 @@ const exec = promisify(execFile);
 const supported = ['pi', 'omp'];
 const usage = `pi-bridge
   setup [--json]
+  backend
   agents list [pi|omp]
   agents import BACKEND:ROLE [--as NAME]
   agents refresh
@@ -41,6 +42,10 @@ async function version(binary, signal) {
     if (error.code === 'ENOENT') return null;
     throw new Error(`${binary} --version failed: ${error.stderr?.trim() || error.message}`);
   }
+}
+
+async function availableBackend(signal) {
+  return await version('pi', signal) === null ? 'omp' : 'pi';
 }
 
 async function readPrompt(signal) {
@@ -166,6 +171,11 @@ export async function runOperation(operation, args, {
       signal.throwIfAborted();
       return { backend, version: installed, rpc: false, detail: error.message };
     }
+  }
+
+  if (operation === 'backend') {
+    parseArgs({ args });
+    return availableBackend(signal);
   }
 
   if (operation === 'setup') {
@@ -299,7 +309,7 @@ export async function runOperation(operation, args, {
     if (!prompt.trim()) throw new Error('Pass the delegated task on stdin.');
     const delegatedPrompt = values['with-transcript'] ? await withTranscript(prompt,
       active.transcriptPath || process.env.PI_BRIDGE_CC_TRANSCRIPT_PATH) : prompt;
-    if (!backend) backend = await version('pi', signal) === null ? 'omp' : 'pi';
+    if (!backend) backend = await availableBackend(signal);
     const readOnly = !values.write || Boolean(!values.resume && active.forceReadOnly);
     const title = review ? `Review${values.base ? ` against ${values.base}` : ''}${values.adversarial ? ' (adversarial)' : ''}`
       : prompt.trim().split(/\r?\n/u, 1)[0].slice(0, 100).replace(/[\p{Cc}]/gu, ' ');

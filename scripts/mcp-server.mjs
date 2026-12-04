@@ -342,6 +342,7 @@ export function createMcpServer(options = {}) {
     load: () => jobsModule ??= import('./jobs.mjs').catch(() => ({})),
   };
   const listSessionsImpl = options.listSessions ?? listSessions;
+  const defaultBackend = ['pi', 'omp'].includes(options.defaultBackend) ? options.defaultBackend : undefined;
 
   const calls = new Map();
   const pending = new Map();
@@ -628,7 +629,7 @@ export function createMcpServer(options = {}) {
   async function runTask(args, context) {
     const owner = ownerFor(args, context.meta);
     const info = await contextFor(owner);
-    let backend = args.backend;
+    let backend = args.backend ?? (args.role || args.resume ? undefined : defaultBackend);
     let write = args.write;
     let background = args.background;
     if (clientCapabilities?.elicitation) ({ backend, write, background } = await elicitTaskChoices({ backend, write, background }, context.signal));
@@ -672,8 +673,9 @@ export function createMcpServer(options = {}) {
       if (!args.backend) throw new Error('A review role without a backend prefix needs backend=pi or backend=omp.');
       role = `${args.backend}:${role}`;
     }
+    const backend = args.backend ?? (role ? undefined : defaultBackend);
     const cli = ['--json'];
-    if (args.backend) cli.push('--backend', args.backend);
+    if (backend) cli.push('--backend', backend);
     if (role) cli.push('--role', role);
     if (args.base) cli.push('--base', args.base);
     if (args.adversarial) cli.push('--adversarial');
@@ -683,8 +685,9 @@ export function createMcpServer(options = {}) {
     return runJob({
       operation: 'review',
       title: `Review${args.base ? ` against ${args.base}` : ''}${args.adversarial ? ' (adversarial)' : ''}`,
-      owner, backend: args.backend ?? role?.split(':', 1)[0] ?? null, role, readOnly: true,
-      signal: context.signal, progressToken: context.progressToken, background: args.background === true,
+      owner, backend: backend ?? role?.split(':', 1)[0] ?? null, role, readOnly: true,
+      signal: context.signal, progressToken: context.progressToken,
+      background: args.background ?? (options.reviewExecution === 'background'),
     }, async ({ onProgress, onJobStarted, signal }) => delegate('review', cli, {
       cwd: await workspace(args.cwd), prompt: args.focus ?? '', signal, owner, readOnly: true, onProgress, onJobStarted,
     }));
@@ -901,7 +904,11 @@ export async function main({ input = process.stdin, output = process.stdout } = 
       // The client is gone; the read loop ends the process.
     }
   };
-  const server = createMcpServer({ write: safeWrite });
+  const server = createMcpServer({
+    write: safeWrite,
+    defaultBackend: process.env.PI_BRIDGE_DEFAULT_BACKEND,
+    reviewExecution: process.env.PI_BRIDGE_REVIEW_EXECUTION,
+  });
   const pendingWork = new Set();
   let stopped = false;
 
