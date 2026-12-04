@@ -97,22 +97,45 @@ test('SessionStart after compaction reinjects attached bridge session IDs', asyn
   assert.match(context, new RegExp(attached, 'u'));
 });
 
+test('automatic review hooks are absent unless explicitly enabled', async () => {
+  const { register } = await import('../hooks/quick-commands.mjs');
+  for (const options of [undefined, { auto_review: false }]) {
+    const events = [];
+    register(event => events.push(event), options);
+    assert.deepEqual(events.filter(event => event.startsWith('classic.')), []);
+  }
+});
+
 test('Stop blocks once for unreviewed turn changes, then accepts a successful review', async t => {
   const root = await temp(t);
   const workspace = await repo(t);
-  const env = { CLAUDE_PLUGIN_DATA: root };
+  const { register } = await import('../hooks/quick-commands.mjs');
+  const hooks = new Map();
+  register((event, handler) => {
+    if (event.startsWith('classic.')) hooks.set(event, handler);
+  }, { auto_review: true });
+  const api = {
+    plugin: { root: new URL('../', import.meta.url).pathname },
+    process: {
+      hookEnv: async () => ({ ...process.env, CLAUDE_PLUGIN_DATA: root, PI_BRIDGE_STATE_DIR: '' }),
+      run: (argv, { cwd, env, stdin, timeoutMs }) => new Promise((resolve, reject) => {
+        const child = execFile(argv[0], argv.slice(1), { cwd, env, timeout: timeoutMs }, (error, stdout, stderr) => {
+          if (error) reject(error);
+          else resolve({ exitCode: 0, stdout, stderr });
+        });
+        child.stdin.end(stdin);
+      }),
+    },
+  };
+  const invoke = (event, input) => hooks.get(`classic.${event}`)(api, { ...input, hook_event_name: event }, async () => ({}));
   const prompt = { session_id: owner, cwd: workspace, prompt_id: 'prompt-1', permission_mode: 'default' };
-  assert.equal((await runHook('UserPromptSubmit', { ...prompt, prompt: 'edit', hook_event_name: 'UserPromptSubmit' }, env)).stdout, '');
+  await invoke('UserPromptSubmit', { ...prompt, prompt: 'edit' });
   await writeFile(join(workspace, 'a.js'), 'two\n');
-  const blocked = await runHook('Stop', { ...prompt, hook_event_name: 'Stop' }, env);
-  const decision = JSON.parse(blocked.stdout);
-  assert.equal(decision.decision, 'block');
-  assert.match(decision.reason, /\/pi-bridge:review --adversarial/u);
-  const looped = await runHook('Stop', { ...prompt, stop_hook_active: true, hook_event_name: 'Stop' }, env);
-  assert.equal(looped.stdout, '');
+  const blocked = await invoke('Stop', prompt);
+  assert.match(blocked.block, /\/pi-bridge:review --adversarial/u);
+  assert.deepEqual(await invoke('Stop', { ...prompt, stop_hook_active: true }), {});
   assert.equal(await markReviewComplete({ root, owner, cwd: workspace }), true);
-  const settled = await runHook('Stop', { ...prompt, hook_event_name: 'Stop' }, env);
-  assert.equal(settled.stdout, '');
+  assert.deepEqual(await invoke('Stop', prompt), {});
 });
 
 test('review credit is limited to the snapshotted default scope', async t => {

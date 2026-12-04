@@ -26,18 +26,6 @@
         ]
       }
     ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/claude-hooks.mjs", "UserPromptSubmit"],
-            "timeout": 60
-          }
-        ]
-      }
-    ],
     "PreCompact": [
       {
         "hooks": [
@@ -46,19 +34,6 @@
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/claude-hooks.mjs", "PreCompact"],
             "timeout": 30
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/claude-hooks.mjs", "Stop"],
-            "timeout": 60,
-            "statusMessage": "Checking pi-bridge review coverage"
           }
         ]
       }

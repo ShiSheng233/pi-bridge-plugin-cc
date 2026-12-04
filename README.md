@@ -89,7 +89,9 @@ Pi roles used for read-only analysis must use the native Pi runner and declare o
 
 By default, review includes staged changes, unstaged changes, and untracked files that Git does not ignore. `--base REF` reviews the working tree against the merge base of `HEAD` and `REF`, and includes untracked paths. Choose `--adversarial` for a review focused on assumptions and failure paths. Generic review uses Pi when available, or OMP otherwise. The bridge limits review prompts to 256 KiB of Git change data.
 
-Use `--wait` or `--background` to select how a review runs. Without either flag, Claude Code estimates the scope from Git status and shortstat and recommends one of the two modes. After a turn changes code, the review gate asks for a working-tree review before completing the turn. A successful review covers the snapshot it received, so subsequent changes can trigger the gate again.
+Use `--wait` or `--background` to select how a review runs. Without either flag, Claude Code estimates the scope from Git status and shortstat and recommends one of the two modes.
+
+Automatic end-of-turn review is off by default. To enable it, turn on **Automatic review** (`auto_review`) for pi-bridge in Claude Code's `/config`, then run `/reload-plugins`. This option requires Claude Code mods and access to classic hook events. After a turn changes code, the hook asks for a working-tree review before Claude finishes the turn. A successful review covers the snapshot it received, so subsequent changes can trigger another review. Run `/pi-bridge:review` whenever you want a manual review.
 
 The read-only tool policy is applied in the backend process. It limits the tools exposed to the delegated model. Filesystem access still follows the process's OS permissions and any Claude Code sandbox that applies to Bash.
 
