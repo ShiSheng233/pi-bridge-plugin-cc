@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { cancelJob, withJob } from '../scripts/jobs.mjs';
 import { createMcpServer } from '../scripts/mcp-server.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -24,13 +26,13 @@ async function harness(t, options = {}) {
   return { server, frames, root };
 }
 
-async function initialize(server, { elicitation = false } = {}) {
+async function initialize(server, { elicitation = false, protocolVersion = '2025-06-18' } = {}) {
   await server.receive({
     jsonrpc: '2.0',
     id: 'init',
     method: 'initialize',
     params: {
-      protocolVersion: '2025-06-18',
+      protocolVersion,
       capabilities: elicitation ? { elicitation: {} } : {},
       clientInfo: { name: 'pi-bridge-test', version: '1' },
     },
@@ -49,6 +51,18 @@ function callTool(server, id, name, args, meta) {
     method: 'tools/call',
     params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) },
   });
+}
+
+const TASKS = 'io.modelcontextprotocol/tasks';
+const RELATED = 'io.modelcontextprotocol/related-task';
+const modern = {
+  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientCapabilities': { extensions: { [TASKS]: {} } },
+};
+
+async function rpc({ server, frames }, id, method, params = {}, meta) {
+  await server.receive({ jsonrpc: '2.0', id, method, params: meta ? { ...params, _meta: meta } : params });
+  return response(frames, id);
 }
 
 function tick(ms = 15) {
@@ -107,7 +121,7 @@ test('initialize negotiates a supported protocol version and advertises tools, r
   assert.equal(result.capabilities.tools.listChanged, false);
 
   await server.receive({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
-  assert.equal(response(frames, 2).result.protocolVersion, '2025-06-18');
+  assert.equal(response(frames, 2).result.protocolVersion, '2025-11-25');
 });
 
 test('tools/list describes the five bridge operations with schemas and annotations', async t => {
@@ -165,6 +179,7 @@ test('task delegates through runOperation with owner, read-only defaults and str
   assert.equal(options.owner, OWNER);
   assert.equal(options.cwd, await realpath(root));
   assert.equal(options.readOnly, true);
+  assert.equal(options.background, false);
   assert.ok(options.signal instanceof AbortSignal);
   assert.equal(typeof options.onProgress, 'function');
   assert.equal(typeof options.onJobStarted, 'function');
@@ -364,6 +379,7 @@ test('background tasks return the registered job and resource links while the ru
   assert.match(structured.resourceUris.result, /^pi-bridge:\/\/jobs\/[0-9a-z-]+\/result$/u);
   assert.match(result.content[0].text, new RegExp(`job: ${CLI_JOB}`, 'u'));
   assert.equal(outbound.signal.aborted, false);
+  assert.equal(outbound.background, true);
 
   await server.receive({ jsonrpc: '2.0', id: 71, method: 'resources/read', params: { uri: structured.resourceUris.log } });
   assert.match(response(frames, 71).result.contents[0].text, /started/u);
@@ -381,6 +397,260 @@ test('background mode refuses to start without an owner to register the job', as
   const { result } = response(frames, 72);
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /Claude Code session/u);
+});
+
+test('2025 task augmentation is optional, validates TTL and rejects tools without task support', async t => {
+  const client = await harness(t, { runOperation: succeedingRun() });
+  await initialize(client.server, { protocolVersion: '2025-11-25' });
+  assert.deepEqual(response(client.frames, 'init').result.capabilities.tasks, { list: {}, cancel: {}, requests: { tools: { call: {} } } });
+  const { tools } = (await rpc(client, 1, 'tools/list')).result;
+  assert.deepEqual(tools.filter(tool => tool.execution?.taskSupport === 'optional').map(tool => tool.name).sort(),
+    ['pi_bridge_resume', 'pi_bridge_review', 'pi_bridge_task']);
+  const call = { name: 'pi_bridge_review', arguments: { background: false } };
+  assert.equal((await rpc(client, 2, 'tools/call', call)).result.structuredContent.sessionId, SESSION);
+  assert.equal((await rpc(client, 3, 'tools/call', { name: 'pi_bridge_sessions', task: {} })).error.code, -32601);
+  for (const [index, task] of [null, [], true, { ttl: -1 }, { ttl: '1000' }].entries()) {
+    assert.equal((await rpc(client, `ttl-${index}`, 'tools/call', { ...call, task })).error.code, -32602);
+  }
+  assert.deepEqual((await rpc(client, 4, 'tasks/list')).result.tasks, []);
+  assert.equal((await rpc(client, 5, 'tasks/list', { cursor: 'unknown' })).error.code, -32602);
+  for (const method of ['tasks/get', 'tasks/result', 'tasks/cancel']) {
+    assert.equal((await rpc(client, method, method, { taskId: SESSION })).error.code, -32602);
+  }
+  const older = await harness(t, { runOperation: succeedingRun() });
+  await initialize(older.server);
+  assert.equal(response(older.frames, 'init').result.capabilities.tasks, undefined);
+  assert.equal((await rpc(older, 1, 'tools/list')).result.tools.some(tool => tool.execution), false);
+  assert.equal((await rpc(older, 2, 'tools/call', { ...call, task: {} })).result.structuredContent.sessionId, SESSION);
+  assert.equal((await rpc(older, 3, 'tasks/list')).error.code, -32601);
+});
+
+test('2025 tasks return immediately, report progress and retain the full result and resources', async t => {
+  const gate = deferred();
+  const started = deferred();
+  const client = await harness(t, { runOperation: async (operation, args, options) => {
+    started.resolve(options);
+    options.onJobStarted(CLI_JOB);
+    options.onProgress({ progress: 1, total: 4, message: 'Preparing review' });
+    return gate.promise;
+  }, reviewExecution: 'background' });
+  await initialize(client.server, { protocolVersion: '2025-11-25' });
+  const { result } = await rpc(client, 1, 'tools/call', {
+    name: 'pi_bridge_review', arguments: { sessionId: OWNER, background: true }, task: { ttl: 60000 },
+  }, { progressToken: 'review' });
+  const { taskId, createdAt } = result.task;
+  assert.equal(result.task.status, 'working');
+  assert.equal(result.task.ttl, 60000);
+  assert.equal(result.task.lastUpdatedAt, createdAt);
+  assert.ok(Number.isFinite(Date.parse(createdAt)));
+  assert.equal(result.content, undefined);
+  const options = await started.promise;
+  assert.equal(options.background, true);
+  assert.equal(options.owner, OWNER);
+  const progress = client.frames.find(frame => frame.method === 'notifications/progress');
+  assert.deepEqual(progress.params._meta[RELATED], { taskId });
+  assert.equal(progress.params.progressToken, 'review');
+  const waiting = rpc(client, 2, 'tasks/result', { taskId });
+  const current = (await rpc(client, 3, 'tasks/get', { taskId }, { [RELATED]: { taskId: SESSION } })).result;
+  assert.equal(current.statusMessage, 'Preparing review');
+  assert.deepEqual((await rpc(client, 4, 'tasks/list')).result.tasks, [current]);
+  assert.equal(response(client.frames, 2), undefined);
+  gate.resolve(JSON.stringify({ sessionId: SESSION, text: 'review finished' }));
+  const output = (await waiting).result;
+  assert.deepEqual(output._meta[RELATED], { taskId });
+  assert.equal(output.structuredContent.sessionId, SESSION);
+  assert.equal(output.structuredContent.text, 'review finished');
+  assert.equal((await rpc(client, 5, 'tasks/get', { taskId })).result.status, 'completed');
+  assert.equal((await rpc(client, 6, 'tasks/cancel', { taskId })).error.code, -32602);
+  assert.deepEqual((await rpc(client, 7, 'tasks/result', { taskId })).result, output);
+  const { resources } = (await rpc(client, 8, 'resources/list')).result;
+  assert.match(resources[0].description, new RegExp(CLI_JOB, 'u'));
+  assert.equal(resources[0].uri.includes(taskId), false);
+  assert.equal((await rpc(client, 9, 'resources/read', { uri: resources[0].uri })).result.contents[0].text, output.content[0].text);
+  const peer = await harness(t, { root: client.root });
+  await initialize(peer.server, { protocolVersion: '2025-11-25' });
+  assert.deepEqual((await rpc(peer, 10, 'tasks/list')).result.tasks, []);
+  assert.equal((await rpc(peer, 11, 'tasks/get', { taskId }, { sessionId: SESSION })).error.code, -32602);
+  assert.deepEqual((await rpc(peer, 12, 'tasks/result', { taskId }, { sessionId: OWNER })).result, output);
+});
+
+test('cancelling a result waiter leaves the task running and a late completion cannot undo task cancellation', async t => {
+  const gate = deferred();
+  const started = deferred();
+  const client = await harness(t, { runOperation: async (operation, args, options) => {
+    started.resolve(options);
+    return gate.promise;
+  } });
+  await initialize(client.server, { protocolVersion: '2025-11-25' });
+  const { taskId } = (await rpc(client, 1, 'tools/call', {
+    name: 'pi_bridge_resume', arguments: { prompt: 'Continue', resume: SESSION, background: false }, task: {},
+  })).result.task;
+  const { signal, background } = await started.promise;
+  assert.equal(background, true);
+  const wait = rpc(client, 2, 'tasks/result', { taskId });
+  await client.server.receive({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+  assert.equal((await wait).error.code, -32800);
+  assert.equal(signal.aborted, false);
+  const pending = rpc(client, 3, 'tasks/result', { taskId });
+  assert.equal((await rpc(client, 4, 'tasks/cancel', { taskId })).result.status, 'cancelled');
+  assert.equal(signal.aborted, true);
+  assert.equal((await pending).result.isError, true);
+  gate.resolve('late success');
+  await client.server.close();
+  assert.equal((await rpc(client, 5, 'tasks/get', { taskId })).result.status, 'cancelled');
+  assert.equal((await rpc(client, 6, 'tasks/cancel', { taskId })).error.code, -32602);
+  assert.match((await rpc(client, 7, 'tasks/result', { taskId })).result.content[0].text, /cancelled/u);
+});
+
+test('legacy task elicitation is correlated and a tool failure remains available through tasks/result', async t => {
+  const client = await harness(t, { runOperation: async () => { throw new Error('Model unavailable'); } });
+  await initialize(client.server, { protocolVersion: '2025-11-25', elicitation: true });
+  const { taskId } = (await rpc(client, 1, 'tools/call', { name: 'pi_bridge_task', arguments: { prompt: 'Analyze' }, task: {} })).result.task;
+  await waitFor(() => client.frames.some(frame => frame.method === 'elicitation/create'));
+  const ask = client.frames.find(frame => frame.method === 'elicitation/create');
+  assert.deepEqual(ask.params._meta[RELATED], { taskId });
+  assert.equal(ask.params.requestedSchema.properties.background, undefined);
+  assert.equal((await rpc(client, 2, 'tasks/get', { taskId })).result.status, 'input_required');
+  await client.server.receive({ jsonrpc: '2.0', id: ask.id, result: { action: 'accept', content: { backend: 'pi', write: false } } });
+  const failure = (await rpc(client, 3, 'tasks/result', { taskId })).result;
+  assert.equal(failure.isError, true);
+  assert.equal(failure.content[0].text, 'Model unavailable');
+  assert.equal((await rpc(client, 4, 'tasks/get', { taskId })).result.status, 'failed');
+});
+
+test('owner job cancellation propagates to the native task and its result', async t => {
+  const started = deferred();
+  const client = await harness(t, { runOperation: (operation, args, options) => withJob({
+    ...options, operation, root: client.root,
+  }, async ({ id, signal }) => {
+    started.resolve(id);
+    await once(signal, 'abort');
+    signal.throwIfAborted();
+  }) });
+  await initialize(client.server, { protocolVersion: '2025-11-25' });
+  const { taskId } = (await rpc(client, 1, 'tools/call', {
+    name: 'pi_bridge_review', arguments: { sessionId: OWNER }, task: {},
+  })).result.task;
+  await cancelJob({ root: client.root, owner: OWNER, id: await started.promise });
+  await waitFor(() => client.frames.some(frame => frame.method === 'notifications/tasks/status'));
+  assert.equal((await rpc(client, 2, 'tasks/get', { taskId })).result.status, 'cancelled');
+  const result = (await rpc(client, 3, 'tasks/result', { taskId })).result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /cancelled/u);
+});
+
+test('expired task handles disappear without deleting their normal job resources', async t => {
+  const client = await harness(t, { runOperation: succeedingRun() });
+  await initialize(client.server, { protocolVersion: '2025-11-25' });
+  const { taskId } = (await rpc(client, 1, 'tools/call', { name: 'pi_bridge_review', task: { ttl: 0 } })).result.task;
+  await waitFor(() => client.frames.some(frame => frame.method === 'notifications/tasks/status' && frame.params.status === 'completed'));
+  assert.equal((await rpc(client, 2, 'tasks/get', { taskId })).error.code, -32602);
+  assert.deepEqual((await rpc(client, 3, 'tasks/list')).result.tasks, []);
+  const { resources } = (await rpc(client, 4, 'resources/list')).result;
+  const uri = resources.find(resource => resource.uri.endsWith('/result')).uri;
+  assert.match((await rpc(client, 5, 'resources/read', { uri })).result.contents[0].text, /done/u);
+});
+
+test('modern discovery validates request metadata, and plain calls can retry an elicitation without launching twice', async t => {
+  const calls = [];
+  const client = await harness(t, { runOperation: async (operation, args, options) => {
+    calls.push({ args, background: options.background });
+    return 'answer';
+  } });
+  const meta = { ...modern, 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } } };
+  const unknown = await rpc(client, 1, 'server/discover', {}, { ...meta, 'io.modelcontextprotocol/protocolVersion': '2099-01-01' });
+  assert.equal(unknown.error.code, -32022);
+  assert.ok(unknown.error.data.supported.includes('2026-07-28'));
+  assert.equal((await rpc(client, 2, 'server/discover')).error.code, -32602);
+  const call = { name: 'pi_bridge_task', arguments: { prompt: 'Analyze' } };
+  const ask = (await rpc(client, 3, 'tools/call', call, meta)).result;
+  assert.equal(ask.resultType, 'input_required');
+  assert.equal(ask.inputRequests.choices.method, 'elicitation/create');
+  assert.deepEqual(calls, []);
+  const inputResponses = { choices: { action: 'accept', content: { backend: 'pi', write: false, background: false } } };
+  const output = (await rpc(client, 4, 'tools/call', { ...call, inputResponses }, meta)).result;
+  assert.equal(output.content[0].text, 'answer');
+  assert.deepEqual(calls, [{ args: ['--json', '--backend', 'pi'], background: false }]);
+});
+
+test('Claude discovers tasks and polls a durable inline result only when the call opted into the extension', async t => {
+  const calls = [];
+  const client = await harness(t, { reviewExecution: 'wait', runOperation: async (operation, args, options) => {
+    calls.push({ operation, background: options.background });
+    options.onJobStarted(CLI_JOB);
+    return JSON.stringify({ sessionId: SESSION, text: 'answer' });
+  } });
+  const plain = { ...modern, 'io.modelcontextprotocol/clientCapabilities': {} };
+  const discovery = (await rpc(client, 1, 'server/discover', {}, plain)).result;
+  assert.equal(discovery.resultType, 'complete');
+  assert.deepEqual(discovery.capabilities.extensions[TASKS], {});
+  assert.ok(discovery.supportedVersions.includes('2026-07-28'));
+  assert.equal(discovery._meta['io.modelcontextprotocol/serverInfo'].name, 'pi-bridge');
+  const call = { name: 'pi_bridge_task', arguments: { prompt: 'Find a bug', sessionId: OWNER } };
+  const listening = rpc(client, 'subscribe', 'subscriptions/listen', { notifications: { resourcesListChanged: true } }, plain);
+  const task = (await rpc(client, 2, 'tools/call', call, modern)).result;
+  assert.equal(task.resultType, 'task');
+  assert.equal(task.status, 'working');
+  assert.ok(task.ttlMs > 0);
+  const { taskId } = task;
+  assert.equal((await rpc(client, 3, 'tasks/get', { taskId }, plain)).error.code, -32021);
+  await waitFor(() => client.frames.some(frame => frame.method === 'notifications/resources/list_changed'));
+  await client.server.receive({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'subscribe' } });
+  await listening;
+  const resources = (await rpc(client, 7, 'resources/list', {}, modern)).result.resources;
+  const uri = resources.find(resource => resource.uri.endsWith('/result')).uri;
+  assert.match((await rpc(client, 'read', 'resources/read', { uri }, modern)).result.contents[0].text, /answer/u);
+  assert.equal((await rpc(client, 4, 'tools/call', call, plain)).result.structuredContent.sessionId, SESSION);
+  assert.equal((await rpc(client, 5, 'tools/call', { ...call, arguments: { ...call.arguments, background: false } }, modern)).result.resultType, 'complete');
+  assert.equal((await rpc(client, 6, 'tools/call', { name: 'pi_bridge_review' }, modern)).result.resultType, 'complete');
+  const next = await harness(t, { root: client.root });
+  const poll = (await rpc(next, 8, 'tasks/get', { taskId }, modern)).result;
+  assert.equal(poll.resultType, 'complete');
+  assert.equal(poll.status, 'completed');
+  assert.equal(poll.result.structuredContent.sessionId, SESSION);
+  assert.match(poll.result.content[0].text, /answer/u);
+  assert.deepEqual(calls, [
+    { operation: 'task', background: true }, { operation: 'task', background: false },
+    { operation: 'task', background: false }, { operation: 'review', background: false },
+  ]);
+});
+
+test('modern requests use inputRequests and tasks/update and cancel without standalone server requests', async t => {
+  const capabilities = { ...modern, 'io.modelcontextprotocol/clientCapabilities': { extensions: { [TASKS]: {} }, elicitation: { form: {} } } };
+  const started = deferred();
+  const client = await harness(t, { runOperation: (operation, args, options) => new Promise((resolve, reject) => {
+    started.resolve({ args, options });
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+  }) });
+  const call = { name: 'pi_bridge_task', arguments: { prompt: 'Analyze' } };
+  const { taskId } = (await rpc(client, 1, 'tools/call', call, capabilities)).result;
+  const ask = (await rpc(client, 2, 'tasks/get', { taskId }, modern)).result;
+  assert.equal(ask.status, 'input_required');
+  assert.equal(ask.inputRequests.choices.method, 'elicitation/create');
+  assert.equal(client.frames.some(frame => frame.method === 'elicitation/create'), false);
+  const inputResponses = { choices: { action: 'accept', content: { backend: 'omp', write: false } } };
+  assert.equal((await rpc(client, 3, 'tasks/update', { taskId, inputResponses }, modern)).result.resultType, 'complete');
+  const { args, options } = await started.promise;
+  assert.deepEqual(args, ['--json', '--backend', 'omp']);
+  assert.equal(options.readOnly, true);
+  assert.equal((await rpc(client, 4, 'tasks/cancel', { taskId }, modern)).result.resultType, 'complete');
+  assert.equal(options.signal.aborted, true);
+  assert.equal((await rpc(client, 5, 'tasks/get', { taskId }, modern)).result.status, 'cancelled');
+});
+
+test('modern failed tool results are delivered inline and resource changes respect subscription IDs', async t => {
+  const client = await harness(t, { runOperation: async () => { throw new Error('No backend installed'); } });
+  const listening = rpc(client, 1, 'subscriptions/listen', { notifications: { resourcesListChanged: true } }, modern);
+  const { taskId } = (await rpc(client, 2, 'tools/call', { name: 'pi_bridge_review', arguments: { background: true } }, modern)).result;
+  await waitFor(() => client.frames.some(frame => frame.method === 'notifications/resources/list_changed'));
+  const change = client.frames.find(frame => frame.method === 'notifications/resources/list_changed');
+  assert.equal(change.params._meta['io.modelcontextprotocol/subscriptionId'], 1);
+  const status = (await rpc(client, 3, 'tasks/get', { taskId }, modern)).result;
+  assert.equal(status.status, 'completed');
+  assert.equal(status.result.isError, true);
+  assert.match(status.result.content[0].text, /No backend installed/u);
+  await client.server.receive({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
+  await listening;
 });
 
 test('sessions lists through the shared state helpers and models/review forward their flags', async t => {

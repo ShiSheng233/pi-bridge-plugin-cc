@@ -15,15 +15,21 @@
  * available (and @-mentionable) after the MCP server restarts.
  */
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, readdir, realpath, unlink } from 'node:fs/promises';
+import { unwatchFile, watchFile } from 'node:fs';
+import { appendFile, mkdir, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { McpTasks, MODERN_VERSION, ProtocolError, TASKS_EXTENSION, TASKS_VERSION, expired, relatedTask } from './mcp-tasks.mjs';
+import { formatModel } from './models.mjs';
 import { atomicWrite, listSessions, sessionId as sessionIdPattern, stateRoot } from './state.mjs';
 
 export const SERVER_NAME = 'pi-bridge';
-export const LATEST_PROTOCOL_VERSION = '2025-06-18';
+export const LATEST_PROTOCOL_VERSION = TASKS_VERSION;
 
-const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const SUPPORTED_PROTOCOL_VERSIONS = [LATEST_PROTOCOL_VERSION, '2025-06-18', '2025-03-26', '2024-11-05'];
+const TASK_EXTENSIONS = { [TASKS_EXTENSION]: {} };
+const PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
+const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const MAX_JOBS = 200;
 const MAX_RESOURCE_JOBS = 50;
 const JOB_ID = /^[0-9a-z-]+$/u;
@@ -32,6 +38,9 @@ const RESOURCE_URI = /^pi-bridge:\/\/jobs\/([0-9a-z-]+)\/(result|log)$/u;
 const pluginVersion = await readFile(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')
   .then(text => JSON.parse(text).version ?? '0.0.0')
   .catch(() => '0.0.0');
+
+const serverInfo = { name: SERVER_NAME, version: pluginVersion };
+const instructions = 'Delegate coding work to the local Pi and Oh My Pi CLIs. Use pi_bridge_task for a new delegation, pi_bridge_review for a read-only review of Git changes, and pi_bridge_sessions to find saved conversations. Continue a run with pi_bridge_resume using the pi-bridge session ID in its result. Delegations are read-only unless write=true.';
 
 export { stateRoot };
 
@@ -73,15 +82,8 @@ function modelText(catalogs) {
   return catalogs.map(({ backend, count, models, error }) => {
     if (error) return `${backend}: ${error}`;
     return [`${backend}: ${count} matching model(s)${count > models.length ? ` (showing ${models.length})` : ''}`,
-      ...models.map(item => `  ${item.id}${item.thinking?.length ? ` [${item.thinking.join(', ')}]` : item.reasoning ? ' [thinking]' : ''}`)].join('\n');
+      ...models.map(item => `  ${formatModel(item)}`)].join('\n');
   }).join('\n\n') || 'No matching models.';
-}
-
-class ProtocolError extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-  }
 }
 
 const sessionIdField = {
@@ -115,6 +117,7 @@ const withTranscriptField = {
 export const tools = [
   {
     name: 'pi_bridge_task',
+    execution: { taskSupport: 'optional' },
     title: 'Delegate a task to Pi or Oh My Pi',
     description: 'Run a delegated coding task with a local Pi or OMP CLI in the current workspace. Read-only by default: set write=true only when the user explicitly authorized edits. The result includes the pi-bridge session ID that continues the conversation later.',
     inputSchema: {
@@ -139,6 +142,7 @@ export const tools = [
   },
   {
     name: 'pi_bridge_resume',
+    execution: { taskSupport: 'optional' },
     title: 'Continue a pi-bridge conversation',
     description: 'Continue a saved Pi or OMP conversation by ID. The companion restores the original backend, specialist, worktree and write mode, so no mode field is accepted.',
     inputSchema: {
@@ -177,6 +181,7 @@ export const tools = [
   },
   {
     name: 'pi_bridge_review',
+    execution: { taskSupport: 'optional' },
     title: 'Review Git changes with Pi or Oh My Pi',
     description: 'Ask a local Pi or OMP backend to review the current Git changes in read-only mode. The backend gets staged, unstaged and untracked change data; the run cannot edit files.',
     inputSchema: {
@@ -206,7 +211,7 @@ export const tools = [
       properties: {
         sessionId: sessionIdField,
         cwd: cwdField,
-        query: { type: 'string', description: 'Model name, ID or provider to search for.' },
+        query: { type: 'string', description: 'Model name, ID, provider or Pi label to search for.' },
         backend: backendField,
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum matches per backend. Defaults to 20.' },
       },
@@ -216,6 +221,8 @@ export const tools = [
     annotations: { title: 'Search Pi and Oh My Pi models', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
+
+const plainTools = tools.map(({ execution, ...tool }) => tool);
 
 function validate(schema, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
@@ -253,7 +260,7 @@ class JobStore {
   async begin(record) {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     const job = {
-      id: `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+      id: record.id ?? `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
       status: 'running',
       createdAt: new Date().toISOString(),
       ...record,
@@ -267,6 +274,26 @@ class JobStore {
     await atomicWrite(join(this.dir, `${job.id}.json`), JSON.stringify(job, null, 2));
   }
 
+  async load(id) {
+    try {
+      return JSON.parse(await readFile(join(this.dir, `${id}.json`), 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  async requestCancellation(job) {
+    await writeFile(join(this.dir, `${job.id}.cancel`), '', { mode: 0o600 });
+  }
+
+  watchCancellation(job, cancel) {
+    const path = join(this.dir, `${job.id}.cancel`);
+    const listener = stat => { if (stat.nlink) cancel(); };
+    watchFile(path, { interval: 250, persistent: false }, listener);
+    return () => unwatchFile(path, listener);
+  }
+
   async log(id, text) {
     await appendFile(join(this.dir, `${id}.log`), `${text}\n`, { mode: 0o600 }).catch(() => {});
   }
@@ -275,6 +302,7 @@ class JobStore {
     Object.assign(job, patch, { finishedAt: new Date().toISOString() });
     await this.save(job);
     await this.log(job.id, `${job.status}${job.error ? `: ${job.error}` : ''}`);
+    if (job.task) await unlink(join(this.dir, `${job.id}.cancel`)).catch(() => {});
     await this.prune();
   }
 
@@ -283,13 +311,15 @@ class JobStore {
     if (names.length <= MAX_JOBS) return;
     const records = await Promise.all(names.map(async name => {
       try {
-        return { name, createdAt: String(JSON.parse(await readFile(join(this.dir, name), 'utf8')).createdAt ?? '') };
+        const job = JSON.parse(await readFile(join(this.dir, name), 'utf8'));
+        if (job.task && !expired(job)) return undefined;
+        return { name, createdAt: String(job.createdAt ?? '') };
       } catch {
         return { name, createdAt: '' };
       }
-    }));
+    })).then(records => records.filter(Boolean));
     records.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
-    for (const { name } of records.slice(0, records.length - MAX_JOBS)) {
+    for (const { name } of records.slice(0, names.length - MAX_JOBS)) {
       await unlink(join(this.dir, name)).catch(() => {});
       await unlink(join(this.dir, name.replace(/\.json$/u, '.log'))).catch(() => {});
     }
@@ -314,7 +344,7 @@ class JobStore {
 
   async read(id, part) {
     if (!JOB_ID.test(id)) throw new ProtocolError(-32602, `Invalid pi-bridge resource ID '${id}'.`);
-    const job = await readFile(join(this.dir, `${id}.json`), 'utf8').then(JSON.parse).catch(() => undefined);
+    const job = await this.load(id);
     if (!job) throw new ProtocolError(-32602, `Unknown pi-bridge resource 'pi-bridge://jobs/${id}/${part}'.`);
     if (part === 'result') {
       if (typeof job.result === 'string') return job.result;
@@ -349,8 +379,11 @@ export function createMcpServer(options = {}) {
   const backgroundControllers = new Set();
   const backgroundRuns = new Set();
   const toolsByName = new Map(tools.map(tool => [tool.name, tool]));
+  const subscriptions = new Map();
+  const tasks = new McpTasks(store, notify, resourcesChanged);
 
   let initialized = false;
+  let legacyTasks = false;
   let clientCapabilities = {};
   let requestSeq = 0;
   let progressSeq = 0;
@@ -363,6 +396,24 @@ export function createMcpServer(options = {}) {
 
   function notify(method, params) {
     write({ jsonrpc: '2.0', method, params });
+  }
+
+  function resourcesChanged(modern) {
+    if (!modern) notify('notifications/resources/list_changed', {});
+    for (const _meta of subscriptions.values()) notify('notifications/resources/list_changed', { _meta });
+  }
+
+  async function listen(params, { id, signal }) {
+    const _meta = { 'io.modelcontextprotocol/subscriptionId': id };
+    const notifications = {};
+    if (params.notifications?.resourcesListChanged === true) {
+      subscriptions.set(id, _meta);
+      notifications.resourcesListChanged = true;
+    }
+    notify('notifications/subscriptions/acknowledged', { _meta, notifications });
+    await new Promise(resolvePromise => signal.addEventListener('abort', resolvePromise, { once: true }));
+    subscriptions.delete(id);
+    return { _meta };
   }
 
   function request(method, params, signal) {
@@ -455,14 +506,20 @@ export function createMcpServer(options = {}) {
       const total = Number.isFinite(update.total) ? update.total : undefined;
       const message = update.message ? String(update.message) : undefined;
       const jobId = jobIdOf(update.jobId);
-      if (jobId) job.jobId = jobId;
+      if (signal.aborted) return;
+      if (jobId && job) job.jobId = jobId;
+      if (job?.task && message) {
+        job.progress = message;
+        job.updatedAt = new Date().toISOString();
+      }
       if (job) {
         const detail = [message ?? `progress ${progress}${total !== undefined ? `/${total}` : ''}`,
           jobId ? `job=${jobId}` : undefined].filter(Boolean).join(' ');
         void store.log(job.id, `${new Date().toISOString()} ${detail}`);
       }
-      if (progressToken === undefined || signal.aborted) return;
+      if (progressToken === undefined || job?.task?.modern) return;
       notify('notifications/progress', {
+        ...(job?.task ? { _meta: relatedTask(job.task.taskId) } : {}),
         progressToken,
         progress,
         ...(total !== undefined ? { total } : {}),
@@ -494,58 +551,57 @@ export function createMcpServer(options = {}) {
     };
   }
 
-  async function runJob({ operation, title, owner, backend, role, readOnly, signal, progressToken, planNote = '', background = false }, work) {
-    if (background && !owner) throw new Error('Background delegation needs a Claude Code session with job tracking; run it in the foreground instead.');
-    const job = await store.begin({ operation, title: title || undefined, owner: owner ?? null, backend: backend ?? null, role: role ?? null, readOnly: readOnly ?? null });
-    const controller = background ? new AbortController() : undefined;
+  async function runJob({ operation, title, owner, backend, role, readOnly, context, planNote = '', background = false }, work) {
+    const { task, signal, progressToken, modern } = context;
+    const detach = !task && background;
+    if (detach && !owner) throw new Error('Background delegation needs a Claude Code session with job tracking; run it in the foreground instead.');
+    const fields = { operation, title: title || undefined, owner: owner ?? null, backend: backend ?? null, role: role ?? null, readOnly: readOnly ?? null };
+    const job = task ? Object.assign(task.job, fields) : await store.begin(fields);
+    const controller = detach ? new AbortController() : undefined;
     if (controller) backgroundControllers.add(controller);
     const runSignal = controller?.signal ?? signal;
-    const onProgress = progressReporter(background ? undefined : progressToken, job, runSignal);
-    let announceStarted;
-    const started = new Promise(resolvePromise => { announceStarted = resolvePromise; });
+    const onProgress = progressReporter(detach ? undefined : progressToken, job, runSignal);
+    const started = detach ? Promise.withResolvers() : undefined;
     const execute = (async () => {
       try {
-        const shaped = shapeDelegation(await work({ job, onProgress, signal: runSignal,
+        runSignal.throwIfAborted();
+        const shaped = shapeDelegation(await work({ onProgress, signal: runSignal, background: detach || Boolean(task),
           onJobStarted: value => {
             const jobId = jobIdOf(value);
             if (jobId) {
               job.jobId = jobId;
-              announceStarted(jobId);
+              started?.resolve(jobId);
             }
           } }));
+        runSignal.throwIfAborted();
         if (planNote) shaped.text += planNote;
         const sessionId = shaped.structured?.sessionId ?? undefined;
-        await store.finish(job, {
-          status: 'completed',
-          result: shaped.text,
+        Object.assign(job, {
           sessionId: sessionId ?? null,
           backend: shaped.structured?.backend ?? job.backend,
           role: shaped.structured?.role ?? job.role,
         });
+        if (!task) await store.finish(job, { status: 'completed', result: shaped.text });
         await recordSession(owner, sessionId);
-        notify('notifications/resources/list_changed', {});
+        if (!task) resourcesChanged(modern);
         return toolResult(shaped);
       } catch (error) {
+        if (task) throw error;
         await store.finish(job, {
           status: runSignal.aborted ? 'cancelled' : 'failed',
           error: messageOf(error),
         }).catch(() => {});
-        notify('notifications/resources/list_changed', {});
+        resourcesChanged(modern);
         throw error;
       } finally {
         if (controller) backgroundControllers.delete(controller);
       }
     })();
-    if (!background) return execute;
+    if (!detach) return execute;
     backgroundRuns.add(execute);
     execute.then(() => backgroundRuns.delete(execute), () => backgroundRuns.delete(execute));
-    execute.catch(() => {});
-    const settled = execute.then(
-      () => { throw new Error(`pi-bridge ${operation} finished before its job registration was reported.`); },
-      error => { throw error; },
-    );
-    settled.catch(() => {});
-    const jobId = await Promise.race([started, settled]);
+    const settled = execute.then(() => { throw new Error(`pi-bridge ${operation} finished before its job registration was reported.`); });
+    const jobId = await Promise.race([started.promise, settled]);
     return backgroundToolResult(job, jobId);
   }
 
@@ -564,7 +620,8 @@ export function createMcpServer(options = {}) {
     });
   }
 
-  async function elicitTaskChoices({ backend, write, background }, signal) {
+  async function elicitTaskChoices({ backend, write, background }, context) {
+    const { task, modern, signal, inputResponses } = context;
     const needBackend = backend === undefined;
     const needWrite = write === undefined;
     const needBackground = background === undefined;
@@ -600,11 +657,12 @@ export function createMcpServer(options = {}) {
         : 'Run this delegated task in the background?';
     let response;
     try {
-      response = await request('elicitation/create', {
-        mode: 'form',
-        message,
-        requestedSchema: { type: 'object', properties, required: Object.keys(properties) },
-      }, signal);
+      const params = { mode: 'form', message, requestedSchema: { type: 'object', properties, required: Object.keys(properties) } };
+      if (task) response = await tasks.elicit(task.job, params, signal, request);
+      else if (modern) {
+        if (!inputResponses?.choices) return { resultType: 'input_required', inputRequests: { choices: { method: 'elicitation/create', params } } };
+        response = inputResponses.choices;
+      } else response = await request('elicitation/create', params, signal);
     } catch (error) {
       if (signal.aborted) throw error;
       return { backend, write, background };
@@ -618,10 +676,10 @@ export function createMcpServer(options = {}) {
     return { backend, write, background };
   }
 
-  async function delegate(operation, args, { cwd, prompt, signal, owner, readOnly, onProgress, onJobStarted }) {
+  async function delegate(operation, args, { cwd, prompt, signal, owner, readOnly, onProgress, onJobStarted, background = false }) {
     const run = await resolveRunOperation();
     return run(operation, args, {
-      cwd, prompt, signal, owner, readOnly, onProgress, onJobStarted,
+      cwd, prompt, signal, owner, readOnly, onProgress, onJobStarted, background,
     });
   }
 
@@ -631,8 +689,13 @@ export function createMcpServer(options = {}) {
     const info = await contextFor(owner);
     let backend = args.backend ?? (args.role || args.resume ? undefined : defaultBackend);
     let write = args.write;
-    let background = args.background;
-    if (clientCapabilities?.elicitation) ({ backend, write, background } = await elicitTaskChoices({ backend, write, background }, context.signal));
+    let background = context.task ? true : args.background;
+    const elicitation = context.capabilities.elicitation;
+    if (elicitation && (elicitation.form || !elicitation.url)) {
+      const choices = await elicitTaskChoices({ backend, write, background }, context);
+      if (choices.resultType === 'input_required') return choices;
+      ({ backend, write, background } = choices);
+    }
     const restricted = planReadOnly(info);
     const readOnly = restricted ? true : write !== true;
     const cli = ['--json'];
@@ -648,9 +711,9 @@ export function createMcpServer(options = {}) {
       : '';
     return runJob({
       operation: 'task', title: titleFrom(args.prompt), owner, backend: backend ?? null, role: args.role ?? null, readOnly,
-      signal: context.signal, progressToken: context.progressToken, planNote, background: background === true,
-    }, async ({ onProgress, onJobStarted, signal }) => delegate('task', cli, {
-      cwd: await workspace(args.cwd), prompt: args.prompt, signal, owner, readOnly, onProgress, onJobStarted,
+      context, planNote, background: background === true,
+    }, async run => delegate('task', cli, {
+      cwd: await workspace(args.cwd), prompt: args.prompt, owner, readOnly, ...run,
     }));
   }
 
@@ -661,9 +724,9 @@ export function createMcpServer(options = {}) {
     const owner = ownerFor(args, context.meta);
     return runJob({
       operation: 'resume', title: `Resume ${args.resume}`, owner, backend: null, role: null, readOnly: null,
-      signal: context.signal, progressToken: context.progressToken, background: args.background === true,
-    }, async ({ onProgress, onJobStarted, signal }) => delegate('resume', cli, {
-      cwd: await workspace(args.cwd), prompt: args.prompt, signal, owner, onProgress, onJobStarted,
+      context, background: args.background === true,
+    }, async run => delegate('resume', cli, {
+      cwd: await workspace(args.cwd), prompt: args.prompt, owner, ...run,
     }));
   }
 
@@ -686,10 +749,10 @@ export function createMcpServer(options = {}) {
       operation: 'review',
       title: `Review${args.base ? ` against ${args.base}` : ''}${args.adversarial ? ' (adversarial)' : ''}`,
       owner, backend: backend ?? role?.split(':', 1)[0] ?? null, role, readOnly: true,
-      signal: context.signal, progressToken: context.progressToken,
+      context,
       background: args.background ?? (options.reviewExecution === 'background'),
-    }, async ({ onProgress, onJobStarted, signal }) => delegate('review', cli, {
-      cwd: await workspace(args.cwd), prompt: args.focus ?? '', signal, owner, readOnly: true, onProgress, onJobStarted,
+    }, async run => delegate('review', cli, {
+      cwd: await workspace(args.cwd), prompt: args.focus ?? '', owner, readOnly: true, ...run,
     }));
   }
 
@@ -762,61 +825,83 @@ export function createMcpServer(options = {}) {
   async function initialize(params) {
     clientCapabilities = params?.capabilities && typeof params.capabilities === 'object' ? params.capabilities : {};
     const requested = params?.protocolVersion;
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : LATEST_PROTOCOL_VERSION;
+    legacyTasks = protocolVersion === TASKS_VERSION;
     return {
-      protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : LATEST_PROTOCOL_VERSION,
+      protocolVersion,
       capabilities: {
+        ...(legacyTasks ? { tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } } } : {}),
         tools: { listChanged: false },
         resources: { subscribe: false, listChanged: true },
         elicitation: {},
         logging: {},
       },
-      serverInfo: { name: SERVER_NAME, version: pluginVersion },
-      instructions: 'Delegate coding work to the local Pi and Oh My Pi CLIs. Use pi_bridge_task for a new delegation, pi_bridge_review for a read-only review of Git changes, and pi_bridge_sessions to find saved conversations. Continue a run with pi_bridge_resume using the pi-bridge session ID in its result. Delegations are read-only unless write=true.',
+      serverInfo, instructions,
     };
   }
 
   async function dispatch(method, params, context) {
+    const { modern, capabilities, meta } = context;
+    if (!modern && !initialized && method !== 'initialize' && method !== 'ping') throw new ProtocolError(-32002, 'Server not initialized.');
+    const extension = capabilities.extensions?.[TASKS_EXTENSION];
+    const hasExtension = extension !== null && typeof extension === 'object' && !Array.isArray(extension);
+    if (modern && !hasExtension && (['tasks/get', 'tasks/cancel', 'tasks/update'].includes(method) ||
+      (method === 'subscriptions/listen' && params.notifications?.taskIds))) {
+      throw new ProtocolError(-32021, 'Missing required client capability', { requiredCapabilities: { extensions: TASK_EXTENSIONS } });
+    }
     switch (method) {
       case 'initialize': return initialize(params);
       case 'ping': return {};
-      case 'tools/list': {
-        if (!initialized) throw new ProtocolError(-32002, 'Server not initialized.');
-        return { tools };
-      }
+      case 'server/discover':
+        if (modern) return {
+          supportedVersions: [MODERN_VERSION], instructions,
+          capabilities: { tools: {}, resources: { listChanged: true }, extensions: TASK_EXTENSIONS },
+        };
+        break;
+      case 'subscriptions/listen':
+        if (modern) return listen(params, context);
+        break;
+      case 'tools/list': return { tools: !modern && legacyTasks ? tools : plainTools };
       case 'tools/call': {
-        if (!initialized) throw new ProtocolError(-32002, 'Server not initialized.');
         const tool = toolsByName.get(params?.name);
         if (!tool) throw new ProtocolError(-32602, `Unknown tool '${params?.name}'.`);
+        const requested = !modern && legacyTasks && params.task !== undefined;
+        if (requested && !tool.execution) throw new ProtocolError(-32601, `Tool '${tool.name}' does not support tasks.`);
         const args = validate(tool.inputSchema, params?.arguments ?? {});
+        const native = modern && hasExtension && tool.execution &&
+          (args.background ?? (tool.name !== 'pi_bridge_review' || options.reviewExecution !== 'wait'));
+        if (requested || native) {
+          return tasks.start({
+            operation: tool.name.slice('pi_bridge_'.length), owner: ownerFor(args, meta),
+            modern, task: requested ? params.task : undefined, signal: context.signal,
+          }, task => callTool(tool.name, args, { ...context, task, signal: task.signal }));
+        }
         try {
-          return await callTool(tool.name, args, { ...context, meta: params?._meta, progressToken: params?._meta?.progressToken });
+          return await callTool(tool.name, args, context);
         } catch (error) {
           if (error instanceof ProtocolError) throw error;
           return { content: [{ type: 'text', text: messageOf(error) }], isError: true };
         }
       }
-      case 'resources/list': {
-        if (!initialized) throw new ProtocolError(-32002, 'Server not initialized.');
-        return resourcesList();
-      }
-      case 'resources/read': {
-        if (!initialized) throw new ProtocolError(-32002, 'Server not initialized.');
-        return resourcesRead(params?.uri);
-      }
-      case 'resources/templates/list': {
-        if (!initialized) throw new ProtocolError(-32002, 'Server not initialized.');
-        return { resourceTemplates: [] };
-      }
-      case 'logging/setLevel': {
-        if (!initialized) throw new ProtocolError(-32002, 'Server not initialized.');
-        return {};
-      }
-      default: throw new ProtocolError(-32601, `Method not found: ${method}`);
+      case 'tasks/get':
+      case 'tasks/result':
+      case 'tasks/list':
+      case 'tasks/update':
+      case 'tasks/cancel':
+        if (modern ? method !== 'tasks/list' && method !== 'tasks/result' : legacyTasks && method !== 'tasks/update') {
+          return tasks.dispatch(method, params, { modern, owner: metaOwner(meta), signal: context.signal });
+        }
+        break;
+      case 'resources/list': return resourcesList();
+      case 'resources/read': return resourcesRead(params?.uri);
+      case 'resources/templates/list': return { resourceTemplates: [] };
+      case 'logging/setLevel': return {};
     }
+    throw new ProtocolError(-32601, `Method not found: ${method}`);
   }
 
-  function errorFrame(id, code, message) {
-    return { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
+  function errorFrame(id, code, message, data) {
+    return { jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : {}) } };
   }
 
   async function receive(message) {
@@ -848,11 +933,26 @@ export function createMcpServer(options = {}) {
     const controller = new AbortController();
     calls.set(id, controller);
     try {
-      const result = await dispatch(method, params, { signal: controller.signal });
+      const meta = params?._meta;
+      const revision = meta?.[PROTOCOL_VERSION];
+      const modern = revision !== undefined || meta?.[CLIENT_CAPABILITIES] !== undefined || method === 'server/discover';
+      if (revision !== undefined && revision !== MODERN_VERSION) {
+        throw new ProtocolError(-32022, 'Unsupported protocol version', { supported: [MODERN_VERSION], requested: revision });
+      }
+      const capabilities = modern ? meta?.[CLIENT_CAPABILITIES] : clientCapabilities;
+      if (modern && (!revision || !capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities))) {
+        throw new ProtocolError(-32602, 'Missing MCP protocol version or client capabilities.');
+      }
+      const result = await dispatch(method, params, { id, signal: controller.signal, meta, modern, capabilities,
+        progressToken: meta?.progressToken, inputResponses: params?.inputResponses });
+      if (modern) {
+        result.resultType ??= 'complete';
+        result._meta = { 'io.modelcontextprotocol/serverInfo': serverInfo, ...result._meta };
+      }
       write({ jsonrpc: '2.0', id, result });
     } catch (error) {
       if (error instanceof ProtocolError) {
-        write(errorFrame(id, error.code, error.message));
+        write(errorFrame(id, error.code, error.message, error.data));
       } else if (controller.signal.aborted) {
         write(errorFrame(id, -32800, messageOf(controller.signal.reason ?? error)));
       } else {
@@ -890,6 +990,7 @@ export function createMcpServer(options = {}) {
     calls.clear();
     for (const controller of backgroundControllers) controller.abort(abortReason);
     backgroundControllers.clear();
+    await tasks.close(abortReason);
     if (backgroundRuns.size) await Promise.allSettled([...backgroundRuns]);
   }
 
