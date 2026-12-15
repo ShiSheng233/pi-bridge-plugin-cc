@@ -66,6 +66,22 @@ function mainSession(AgentRegistry) {
 	return ref.session;
 }
 
+// OMP sends the parent tool call ID on lifecycle frames and only the child's
+// registry ID on raw events. A resumed turn already knows that registry ID.
+async function watchActivity(events, { activityFile, agentId }, toolCallId) {
+	const { recordActivity } = await import("./activity.mjs");
+	const offLifecycle = toolCallId && events.on("task:subagent:lifecycle", frame => {
+		if (frame.status === "started" && frame.parentToolCallId === toolCallId) agentId = frame.id;
+	});
+	const offEvent = events.on("task:subagent:event", ({ id, event }) => {
+		if (agentId && id === agentId) recordActivity(activityFile, event);
+	});
+	return () => {
+		offEvent();
+		offLifecycle?.();
+	};
+}
+
 /** Claim this job's delivery so completion cannot start another turn on the parent. */
 export async function taskResult(session, result, role, registry) {
 	const single = result?.details?.results?.[0];
@@ -117,7 +133,7 @@ async function runNamed(session, request, modules) {
 		const tool = session.getToolByName("task");
 		if (!tool) throw new Error("pi-bridge: the native `task` tool is unavailable in this OMP session");
 		const result = await tool.execute(
-			`pi-bridge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+			modules.toolCallId,
 			{
 				agent: request.role,
 				task: request.prompt,
@@ -189,6 +205,7 @@ async function continueNamed(session, request, modules) {
 		id: request.agentId,
 		agent,
 		message: request.prompt,
+		...(modules.eventBus ? { eventBus: modules.eventBus } : {}),
 		...(init?.outputSchema !== undefined ? { outputSchema: init.outputSchema } : {}),
 		...(init?.outputSchemaMode !== undefined ? { outputSchemaMode: init.outputSchemaMode } : {}),
 	});
@@ -253,6 +270,7 @@ export default function pi(api) {
 			const requestPath = String(rawArgs ?? "").trim();
 			let request = {};
 			let resultPath;
+			let stopActivity;
 			const response = { ok: false };
 			try {
 				request = JSON.parse(fs.readFileSync(requestPath, "utf8"));
@@ -260,6 +278,11 @@ export default function pi(api) {
 				fs.writeFileSync(`${resultPath}.started`, "");
 				const { AgentRegistry } = await import("@oh-my-pi/pi-coding-agent");
 				const modules = { AgentRegistry };
+				if (request.op === "run") modules.toolCallId = `pi-bridge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+				if (request.activityFile) {
+					modules.eventBus = api.events;
+					stopActivity = await watchActivity(api.events, request, modules.toolCallId);
+				}
 				if (request.op === "list") {
 					modules.discoverAgents = (await import("@oh-my-pi/pi-coding-agent/task")).discoverAgents;
 					try {
@@ -318,6 +341,7 @@ export default function pi(api) {
 			} catch (error) {
 				response.error = errorText(error);
 			} finally {
+				stopActivity?.();
 				if (!resultPath) resultPath = `${requestPath}.res.json`;
 				try {
 					writeAtomic(resultPath, response);

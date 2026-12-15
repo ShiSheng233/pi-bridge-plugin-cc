@@ -17,6 +17,7 @@
  * MCP/LSP/extensions/memory.
  */
 import * as fsp from "node:fs/promises";
+import { recordActivity } from "../../activity.mjs";
 import { ensureBridgeExtension } from "./operations.mjs";
 
 const READ_ONLY_TOOLS = ["read", "grep", "glob", "web_search"];
@@ -66,6 +67,7 @@ export async function runGeneric(ctx) {
 		// `session_settled` can arrive in the same stdout batch as `prompt_result`.
 		const turn = rpc.waitFor(frame => frame.type === "prompt_result" && frame.id === requestId);
 		const quiescence = rpc.waitFor(frame => frame.type === "session_settled");
+		if (ctx.activityFile) rpc.onFrame(frame => recordActivity(ctx.activityFile, frame));
 		const acknowledged = (await rpc.command("prompt", { message: `${DELEGATED_HEADER}\n\n${ctx.prompt}` }, requestId)) ?? {};
 		let outcome;
 		if (acknowledged.agentInvoked !== false) outcome = await turn;

@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const EXTENSION_SOURCE = fileURLToPath(new URL("./omp-extension.mjs", import.meta.url));
+const ACTIVITY_SOURCE = fileURLToPath(new URL("../../activity.mjs", import.meta.url));
 const COMMAND = "pi-bridge-omp";
 const START_WATCHDOG_MS = 120_000;
 
@@ -29,19 +30,17 @@ export function ompStatePaths(stateDir) {
 	};
 }
 
+async function copyIfChanged(from, to) {
+	const source = await fsp.readFile(from, "utf8");
+	if (source !== (await readOptional(to))) await fsp.writeFile(to, source, "utf8");
+}
+
 /** Materialize the bridge extension inside the private state directory. */
 export async function ensureBridgeExtension(stateDir) {
 	const paths = ompStatePaths(stateDir);
 	await fsp.mkdir(paths.root, { recursive: true });
 	await fsp.mkdir(paths.sessions, { recursive: true });
-	const source = await fsp.readFile(EXTENSION_SOURCE, "utf8");
-	let current;
-	try {
-		current = await fsp.readFile(paths.extension, "utf8");
-	} catch {
-		current = undefined;
-	}
-	if (current !== source) await fsp.writeFile(paths.extension, source, "utf8");
+	await copyIfChanged(EXTENSION_SOURCE, paths.extension);
 	return paths;
 }
 
@@ -141,6 +140,7 @@ async function requireBridgeCommand(rpc) {
 async function runBridgeRequest({ ctx, op, args, token }) {
 	const paths = await ensureBridgeExtension(ctx.stateDir);
 	const sessionFile = requireTokenSession(token);
+	if (ctx.activityFile) await copyIfChanged(ACTIVITY_SOURCE, path.join(paths.root, "activity.mjs"));
 	const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 	const requestPath = path.join(paths.root, `req-${nonce}.json`);
 	const resultPath = `${requestPath}.res.json`;
@@ -161,7 +161,7 @@ async function runBridgeRequest({ ctx, op, args, token }) {
 			await requireBridgeCommand(rpc);
 			await fsp.writeFile(
 				requestPath,
-				JSON.stringify({ op, resultPath, planPath: paths.plan, ctx: { cwd: ctx.cwd }, ...args }),
+				JSON.stringify({ op, resultPath, planPath: paths.plan, ctx: { cwd: ctx.cwd }, activityFile: ctx.activityFile, ...args }),
 				"utf8",
 			);
 			const acknowledged = (await rpc.command("prompt", { message: `/${COMMAND} ${requestPath}` })) ?? {};
