@@ -6,13 +6,19 @@ Use Pi and Oh My Pi as native Claude Code subagents. Claude Code delegates the a
 
 You need Claude Code, Node.js 22 or later, and at least one of `pi` or `omp` on `PATH`. Git is needed for `/pi-bridge:review`.
 
-Load the plugin for one Claude Code session from this checkout:
+In a Claude Code terminal session (2.1.337 or later), [install directly from GitHub](https://code.claude.com/docs/en/discover-plugins#install-from-a-git-address). Claude Code installs the plugin at user scope and reloads it automatically.
+
+```text
+/plugin install ShiSheng233/pi-bridge-plugin-cc
+```
+
+For a single session from a local checkout, run
 
 ```sh
 claude --plugin-dir /absolute/path/to/pi-bridge-plugin-cc
 ```
 
-To install from the GitHub marketplace, run these in Claude Code:
+For older versions or an explicit marketplace install, run these in Claude Code.
 
 ```text
 /plugin marketplace add shisheng233/pi-bridge-plugin-cc
@@ -38,6 +44,7 @@ Set these pi-bridge options in Claude Code's `/config`, then run `/reload-plugin
 - To continue, ask Claude to follow up with the same agent. The wrapper uses the earlier `pi-bridge session` ID. If several runs match, provide the ID from the desired result. A continuation keeps its original worktree, backend, role and write mode.
 - Claude Code owns background execution and cancellation. Use `/pi-bridge:status` to see jobs for the current Claude conversation and `/pi-bridge:cancel JOB_ID` to stop one. Job IDs identify runs. Session IDs identify resumable backend conversations.
 - Use `--background` on `/pi-bridge:review`, `/pi-bridge:task`, or `/pi-bridge:resume` to launch a native background Bash job. In Claude Code 2.1.334, `status`, `cancel`, and `sessions` can run directly without a model turn when plugin mods are enabled.
+- On Claude Code 2.1.335 or later, interrupting the conversation cancels its foreground bridge jobs. Explicit background jobs continue until completion, cancellation, or session end.
 - Use `/pi-bridge:task --with-transcript` to include a recent excerpt of the active Claude Code conversation in the backend prompt. This opt-in forwards user and assistant text and text tool results. The selected backend provider receives the excerpt with the task.
 - Plan mode restricts bridge tasks and continuations to read-only tools. A writable named OMP conversation must be resumed outside plan mode or replaced by a new read-only task.
 
@@ -62,11 +69,13 @@ Claude Code restores the session IDs used in the conversation after context comp
 /pi-bridge:review --backend pi --model PROVIDER/ID --thinking high
 ```
 
-`models` requires a search term and returns up to 20 matches per backend by default. Use a backend name to search only that backend or `--limit` to request up to 50 matches.
+`models` requires a search term and returns up to 20 matches per backend by default. Use a backend name to search only that backend or `--limit` to request up to 50 matches. Pi searches also match model labels and use the provider's ranking. The list shows the thinking levels available for each reasoning model.
 
 Use an exact ID from the selected backend. You can also request the model and thinking level when calling a native bridge agent directly. A generic conversation can accept these flags on `/pi-bridge:resume` and returns to its prior model and thinking level after the turn. A new named specialist accepts `--model` and, with it, `--thinking` under the backend's role policy. OMP can require `task.perCallModel` and an approved route for its named roles. Resuming a named specialist uses its original launch configuration.
 
 Omitting `--thinking` and setting `--thinking inherit` both leave effort selection to the backend. `--thinking off` explicitly requests no thinking. A model without advertised thinking support is shown without a thinking label.
+
+On OMP, `--thinking auto` lets the backend pick the effort for each turn. A temporary override restores that setting afterward. For long tasks, use `--thinking persistent` on models that advertise it in OMP 19.6.0 or later. Named roles still follow OMP's per-call model and effort limits.
 
 ## Named specialists
 
@@ -81,7 +90,7 @@ Omitting `--thinking` and setting `--thinking inherit` both leave effort selecti
 
 Import creates a thin project subagent in `.claude/agents/`. Ask Claude to use `omp-reviewer` or type `@agent-omp-reviewer`. The backend still resolves the original role at runtime. Different names allow Pi and OMP roles with the same name to coexist, and `--as` avoids conflicts with hand-written Claude agents. `refresh` updates descriptions and `remove` only removes bridge-generated wrappers.
 
-- **OMP.** Uses the runtime’s native task-agent catalog and exact-name dispatch. OMP applies the selected role’s model routing, thinking level, advisor and spawn policy. Named-role support targets OMP 19.4.1 and checks that the runtime exposes the required interfaces.
+- **OMP.** `agents list omp` shows the configured model candidates in fallback order. OMP resolves the named role and applies its routing, thinking level, advisor and spawn policy. The bridge waits for the role's final answer whether OMP runs it inline or as a background job. The outer Claude Code task can still run in the background.
 - **Pi.** Basic delegation works with Pi 1.7.0. Named roles require the `pi-subagents` extension, which you can install with `pi install npm:pi-subagents`. Version 0.90.0 was tested for role discovery, execution and continuation. Enable the extension in a scope that your Pi session already trusts.
 
 When a role’s runtime can return a continuation handle, the response includes a `pi-bridge session` ID. For Pi roles using detached runners, cancellation uses the extension’s stop operation. A forced process kill can interrupt that cleanup.
@@ -108,6 +117,10 @@ The read-only tool policy is applied in the backend process. It limits the tools
 
 The plugin registers a local `pi-bridge` MCP server. Claude Code can call `pi_bridge_task`, `pi_bridge_resume`, `pi_bridge_sessions`, `pi_bridge_review`, and `pi_bridge_models` with structured inputs. The server emits progress notifications for clients that request them. Completed runs expose their output and job log as MCP resources. Use Claude Code's `@` menu to attach a resource. Clients that support MCP elicitation can prompt for missing execution choices.
 
+On supported Claude Code sessions, the [MCP tasks extension](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server) lets you track and cancel long delegations from `/tasks`. Claude Code receives the answer when the task finishes. This requires protocol revision `2026-07-28` and the tasks capability on the call. Set `background: false` to wait for the answer in the original call. For foreground calls with progress enabled, the bridge reports when OMP starts and finishes waiting for advisors.
+
+Clients on `2025-11-25` can request a task with `params.task`. Older clients can still use `background: true` and `/pi-bridge:status`. Native task handles last up to 24 hours from creation. A client can retrieve a finished task after reconnecting. Stopping the local MCP server cancels running tasks.
+
 ## Direct CLI
 
 ```sh
@@ -119,6 +132,8 @@ node scripts/pi-bridge-companion.mjs review --backend pi --base main </dev/null
 ```
 
 The direct CLI accepts `--state-dir` on `status`, `cancel`, `sessions`, `resume`, `task`, and `review`. Claude Code passes its plugin data directory automatically. Direct calls otherwise use `PI_BRIDGE_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/pi-bridge`. `resume ID` loads the saved backend and working directory. `task --resume ID` is available when you want to supply that target explicitly. Use `--json` for machine-readable job status, model catalogs, history and results. If a worker dies while holding a lock, the bridge checks the recorded process before reclaiming the lock.
+
+The companion stays attached to its caller. When a host launches `task`, `review`, or `resume` in the background, pass `--background` to keep the job running across Claude Code interrupts.
 
 ## Script architecture
 
