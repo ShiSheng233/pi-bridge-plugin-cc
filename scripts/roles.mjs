@@ -33,7 +33,7 @@ async function readWrapper(path) {
 }
 
 function render(name, backend, role) {
-  const description = `Delegate to the local ${backend} specialist ${role.name}. ${role.description ?? ''}`.replace(/\s+/gu, ' ').trim();
+  const description = `Delegate to the local ${backend} specialist ${role.name}. Prefix the prompt with --write for authorized changes. ${role.description ?? ''}`.replace(/\s+/gu, ' ').trim();
   const metadata = JSON.stringify({ backend, role: role.name }).replaceAll('-', '\\u002d').replaceAll('>', '\\u003e');
   return `---
 name: ${name}

@@ -1,3 +1,5 @@
+import { register as registerDirectAgents } from './direct-agents.mjs';
+
 async function runQuickCommand($, event, next) {
   try {
     const env = await $.process.hookEnv();
@@ -35,6 +37,7 @@ async function checkReviewCoverage($, event, next) {
 }
 
 export function register(on, options) {
+  registerDirectAgents(on, options);
   on('command.run', { command: 'pi-bridge:status' }, runQuickCommand);
   on('command.run', { command: 'pi-bridge:cancel' }, runQuickCommand);
   on('command.run', { command: 'pi-bridge:sessions' }, runQuickCommand);

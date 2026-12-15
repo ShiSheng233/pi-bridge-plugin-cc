@@ -4,6 +4,13 @@
   "author": { "name": "pi-bridge contributors" },
   "description": "Delegate Claude Code subagent work to local Pi and Oh My Pi sessions and their named specialists.",
   "userConfig": {
+    "agent_execution": {
+      "type": "string",
+      "title": "Subagent execution",
+      "description": "Auto uses direct Pi and OMP execution when available. Direct requires mod support. Wrapper uses a Claude subagent to run the companion.",
+      "options": ["auto", "direct", "wrapper"],
+      "default": "auto"
+    },
     "auto_review": {
       "type": "boolean",
       "title": "Automatic review",

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -7,6 +8,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { register } from '../hooks/direct-agents.mjs';
+import { waitNative } from '../scripts/native.mjs';
 import { endOwner, interruptOwner, ownerContext, updateOwner } from '../scripts/jobs.mjs';
 import { processIdentity } from '../scripts/process.mjs';
 import { withTranscript } from '../scripts/transcript.mjs';
@@ -82,6 +85,114 @@ async function until(read) {
     await delay(25);
   }
 }
+
+async function nativeAgent(t, mode = 'auto', detached = false) {
+  const { cwd, root } = await fixture(t);
+  const hooks = new Map();
+  register((name, hook) => hooks.set(name, hook), { agent_execution: mode });
+  const ready = join(cwd, 'native.json');
+  const controller = new AbortController();
+  let calls = 0;
+  const api = {
+    plugin: { root: fileURLToPath(new URL('../', import.meta.url)), name: 'pi-bridge' },
+    session: { id: async () => 'native-owner', root: async () => cwd, surfaces: async () => [] },
+    process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: root }), spawn: () => assert.fail('unexpected background') },
+    fs: {
+      ancestors: async () => [],
+      write: async (file, text) => {
+        await mkdir(join(root, 'direct'), { recursive: true });
+        await writeFile(file, text, { flag: 'wx' });
+        return { isSet: true };
+      },
+      read: file => readFile(file, 'utf8'), remove: file => rm(file),
+    },
+    agent: { call: ({ tool, input }, { signal }) => {
+      assert.equal(tool, 'Bash');
+      assert.equal(signal, controller.signal);
+      calls++;
+      return new Promise((resolve, reject) => {
+        execFile('/bin/sh', ['-c', input.command], { cwd, signal: detached ? undefined : signal, timeout: 5000,
+          env: { ...process.env, PATH: `${cwd}/bin:${process.env.PATH}`, READY: ready, PI_BRIDGE_STATE_DIR: '', PI_BRIDGE_CC_READ_ONLY: '' } },
+        (error, stdout, stderr) => error ? reject(new Error(stderr || error.message)) : resolve({ result: { stdout } }));
+      });
+    } },
+  };
+  async function dispatch(prompt, agentId = 'a', extra = {}) {
+    const event = { prompt, subagentType: 'pi-bridge:pi', provider: { plugin: 'pi-bridge@inline' }, ...extra };
+    const result = await hooks.get('agent.spawn')(api, event, async () => ({ agentId }));
+    if (result.deny) return result.deny;
+    const next = Object.assign(async function* () { yield { kind: 'text', text: 'Claude handled this' }; }, { signal: controller.signal });
+    let text = '';
+    for await (const chunk of hooks.get('turn.step')(api, { agentId, index: 0, turnId: randomUUID() }, next)) {
+      if (chunk.kind === 'text') text += chunk.text;
+    }
+    return text;
+  }
+  return { api, root, cwd, controller, dispatch, calls: () => calls, backend: () => readFile(ready, 'utf8').then(JSON.parse) };
+}
+
+test('native turns send literal text, resume by agent identity and never widen read-only access', async t => {
+  const { dispatch, backend, calls } = await nativeAgent(t);
+  const prompt = "Explain --write and $(exit 1)\n'quoted' COMPLETE";
+  const first = await dispatch(prompt);
+  assert.match(first, /^Review finished\.\n\npi-bridge session: [a-f0-9-]+$/u);
+  const initial = await backend();
+  assert.ok(initial.message.endsWith(prompt));
+  assert.ok(initial.argv.includes('--no-extensions'));
+  const second = await dispatch('--write another COMPLETE', 'b', { background: true });
+  assert.notEqual(second, first);
+  assert.ok(!(await backend()).argv.includes('--no-extensions'));
+  const resume = { resume: { agentId: 'a' } };
+  assert.equal(await dispatch('follow-up COMPLETE', 'a', resume), first);
+  assert.ok((await backend()).message.endsWith('follow-up COMPLETE'));
+  assert.match(await dispatch('--write change COMPLETE', 'a', resume), /write mode/u);
+  assert.match(await dispatch('lost COMPLETE', 'lost', { resume: { agentId: 'lost' } }), /no saved/u);
+  assert.equal(await dispatch('investigate COMPLETE', 'b', { permissionMode: 'plan', resume: { agentId: 'b' } }), second);
+  assert.ok((await backend()).argv.includes('--no-extensions'));
+  assert.equal(calls(), 6);
+});
+
+test('native routing isolates other agents and refuses unsafe assignments without retry', async t => {
+  const { api, cwd, dispatch, calls } = await nativeAgent(t);
+  const project = { subagentType: 'reviewer', provider: { plugin: 'project' } };
+  assert.equal(await dispatch('unrelated', 'other', project), 'Claude handled this');
+  await mkdir(join(cwd, '.claude', 'agents'), { recursive: true });
+  await writeFile(join(cwd, '.claude', 'agents', 'reviewer.md'), '---\nname: reviewer\n---\n\n<!-- pi-bridge role {"backend":"omp","role":"reviewer"} -->\n');
+  assert.match(await dispatch('--role scout review', 'role', project), /role must match/u);
+  assert.match(await dispatch('--write edit', 'a', { permissionMode: 'plan' }), /read-only/u);
+  assert.equal(calls(), 0);
+  api.agent.call = async () => ({ deny: 'permission denied' });
+  assert.equal(await dispatch('do work'), 'pi-bridge: permission denied');
+  api.process.hookEnv = async () => ({});
+  assert.equal(await dispatch('fallback'), 'Claude handled this');
+  const strict = await nativeAgent(t, 'direct');
+  strict.api.process.hookEnv = async () => ({});
+  assert.match(await strict.dispatch('unavailable'), /requires a plugin data directory/u);
+});
+
+test('a backgrounded native Bash call delivers its result once and stops on agent cancellation', async t => {
+  const { api, controller, dispatch, backend, cwd, calls } = await nativeAgent(t, 'auto', true);
+  const call = api.agent.call;
+  let worker;
+  api.agent.call = async (request, options) => {
+    worker = call(request, options);
+    return { result: { backgroundTaskId: 'bash-task' } };
+  };
+  api.process.spawn = async function* ({ argv }) {
+    await waitNative(argv.at(-1), controller.signal);
+    return { code: 0 };
+  };
+  assert.match(await dispatch('task COMPLETE'), /Review finished/u);
+  await worker;
+  const initialPid = (await backend()).pid;
+  const pending = dispatch('hold open', 'b');
+  await until(async () => (await backend()).pid !== initialPid);
+  controller.abort();
+  assert.match(await pending, /aborted|cancelled/iu);
+  await worker;
+  assert.equal(await readFile(join(cwd, 'native.json.aborted'), 'utf8'), 'aborted');
+  assert.equal(calls(), 2);
+});
 
 test('plan mode constrains backend tools and cancel only sees jobs from the calling Claude session', async t => {
   const { root, start, call, backend } = await fixture(t);

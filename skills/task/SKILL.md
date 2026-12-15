@@ -16,7 +16,7 @@ Select `pi-bridge:pi` or `pi-bridge:omp` for the chosen backend. For `--role BAC
 
 Arguments: $ARGUMENTS
 
-Agent route: send the selected agent the full task and the separately specified `--model`, `--thinking` and `--with-transcript` values. Preserve the exact provider/model ID. When `--with-transcript` is present, tell the agent to add that flag to its companion call; the companion reads the owner's transcript path or `PI_BRIDGE_CC_TRANSCRIPT_PATH` instead of relying on a summary. Authorization to write follows the user's task or explicit `--write`. Include the bridge result and its session ID in your reply.
+Agent route: start the Agent prompt with the requested flags, followed by the full task on the next line. Use `--role 'NAME'` for an unimported specialist, `--model PROVIDER/ID`, `--thinking LEVEL`, and `--with-transcript` only when requested. Include `--write` for authorized edits. Preserve the exact provider/model ID and role name. Use `--` to separate options from a task that starts with `--`. Include the bridge result and its session ID in your reply.
 
 Forward `--thinking persistent` only for OMP models that support it. For a background task, run
 

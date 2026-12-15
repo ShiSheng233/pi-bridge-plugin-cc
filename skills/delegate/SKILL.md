@@ -6,6 +6,8 @@ allowed-tools: Bash(node:*)
 argument-hint: '[--model PROVIDER/ID] [--thinking LEVEL] [--write] [--with-transcript] task'
 ---
 
+Configured execution mode: `${user_config.agent_execution}`. If it is `direct` and you are reading these instructions as the Claude subagent, report that direct execution is unavailable and stop. Do not launch the companion in that mode.
+
 Run one Bash call in the current working directory with a 600000 ms timeout. Keep it in the foreground so this subagent can return the result. If Claude Code moves the command to the background, stay active until it finishes. Use the bridge job ID from the command output and the companion's `status` command to check for completion. Then read the reported output file and return the result.
 
 Replace `BACKEND` with the configured backend. For an imported specialist, add `--role 'ROLE'` using its configured name. For a generic agent, add `--role` only when the user explicitly selects a named role for that backend. Shell-quote every argument as a literal. Choose a single-quoted here-document delimiter that does not occur on any line of the task. Keep the current working directory.

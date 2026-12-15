@@ -1,6 +1,6 @@
 ---
 name: pi
-description: Delegate coding, diagnosis, or a second opinion to the user's local Pi. Use when Pi is requested or the user wants an independent local agent without specifying a backend.
+description: Delegate coding, diagnosis, or a second opinion to the user's local Pi. Prefix the prompt with --write for authorized changes. Other options (--role, --model, --thinking, --with-transcript) also go before the task.
 tools: Bash
 skills:
   - pi-bridge:delegate

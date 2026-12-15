@@ -1,6 +1,6 @@
 ---
 name: omp
-description: Delegate coding, diagnosis, or a second opinion to the user's local Oh My Pi. Use when OMP is requested or the work relies on OMP models, tools, or agents.
+description: Delegate coding, diagnosis, or a second opinion to the user's local Oh My Pi. Prefix the prompt with --write for authorized changes. Other options (--role, --model, --thinking, --with-transcript) also go before the task.
 tools: Bash
 skills:
   - pi-bridge:delegate
