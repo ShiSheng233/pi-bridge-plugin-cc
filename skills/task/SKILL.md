@@ -8,7 +8,7 @@ allowed-tools: Agent, Bash(node:*)
 
 Delegate through the native Claude Code Agent tool in the foreground. For an explicit background request, launch the delegation from the main conversation.
 
-Background route: when the raw arguments include `--background`, launch the companion yourself with one Bash call using `run_in_background: true`. Remove that token and keep the other flags and full task text, translating a role selector into the companion flags below. Apply the configured backend as described below. Do not wait, poll, or call `BashOutput`; tell the user the job started and to check `/pi-bridge:status`. When Claude Code reports the background task finished, return its output verbatim.
+When the raw arguments include `--background`, launch the companion yourself with one Bash call using `run_in_background: true`. Pass `--background` to the companion so the job survives a turn interruption. Keep the other flags and full task text, translating a role selector into the companion flags below. Apply the configured backend as described below. Do not wait, poll, or call `BashOutput`. Tell the user the job started and to check `/pi-bridge:status`. When Claude Code reports the background task finished, return its output verbatim.
 
 Configured default backend: `${user_config.default_backend}`. Use `pi` or `omp` when configured and the user supplied neither a backend nor a role. Treat any other value as `auto`. For `auto` on the Agent route, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" backend` and use its output. On the background route, omit `--backend` for `auto` so the companion detects the backend itself.
 
@@ -18,8 +18,10 @@ Arguments: $ARGUMENTS
 
 Agent route: send the selected agent the full task and the separately specified `--model`, `--thinking` and `--with-transcript` values. Preserve the exact provider/model ID. When `--with-transcript` is present, tell the agent to add that flag to its companion call; the companion reads the owner's transcript path or `PI_BRIDGE_CC_TRANSCRIPT_PATH` instead of relying on a summary. Authorization to write follows the user's task or explicit `--write`. Include the bridge result and its session ID in your reply.
 
+Forward `--thinking persistent` only for OMP models that support it. For a background task, run
+
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" task [--backend BACKEND] [--role 'ROLE'] [--model 'PROVIDER/ID'] [--thinking LEVEL] [--write] [--with-transcript] <<'PI_BRIDGE_TASK_EOF'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" task --background [--backend BACKEND] [--role 'ROLE'] [--model 'PROVIDER/ID'] [--thinking LEVEL] [--write] [--with-transcript] <<'PI_BRIDGE_TASK_EOF'
 The full delegated task.
 PI_BRIDGE_TASK_EOF
 ```

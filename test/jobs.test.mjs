@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { endOwner, ownerContext, updateOwner } from '../scripts/jobs.mjs';
+import { endOwner, interruptOwner, ownerContext, updateOwner } from '../scripts/jobs.mjs';
 import { processIdentity } from '../scripts/process.mjs';
 import { withTranscript } from '../scripts/transcript.mjs';
 
@@ -102,6 +102,31 @@ test('plan mode constrains backend tools and cancel only sees jobs from the call
   assert.equal(await readFile(`${run.ready}.aborted`, 'utf8'), 'aborted');
   assert.equal((await call(owner, ['status', job.id])).jobs[0].status, 'cancelled');
   assert.equal(await processIdentity(spawned.pid), null);
+});
+
+test('Interrupt reaps an orphaned foreground resume and leaves a background job cancellable', async t => {
+  const { root, start, call, backend } = await fixture(t);
+  const owner = 'interrupted-owner';
+  const { sessionId } = await call(owner, ['task', '--backend', 'pi'], 'Save this message. COMPLETE');
+  const background = start(owner, ['task', '--backend', 'pi', '--background'], 'Continue in the background.');
+  await backend(background);
+  const foreground = start(owner, ['resume', sessionId], 'Start a long turn.');
+  const spawned = await backend(foreground);
+  const exit = once(foreground.child, 'exit');
+  foreground.child.kill('SIGKILL');
+  await exit;
+
+  await interruptOwner({ root, owner });
+  await assert.rejects(access(join(root, 'sessions', sessionId, 'running.lock')), { code: 'ENOENT' });
+  assert.equal(await processIdentity(spawned.pid), null);
+  const { jobs } = await call(owner, ['status']);
+  assert.equal(jobs.find(job => job.operation === 'resume').status, 'interrupted');
+  const running = jobs.find(job => job.background);
+  assert.equal(running.status, 'running');
+  assert.equal((await call(owner, ['cancel', running.id])).status, 'cancelling');
+  assert.match((await background.result).stderr, /job cancelled/u);
+  const followUp = await call(owner, ['resume', sessionId], 'New turn. COMPLETE');
+  assert.equal(followUp.sessionId, sessionId);
 });
 
 test('SessionEnd reaps a hard-killed continuation and keeps the saved conversation', async t => {

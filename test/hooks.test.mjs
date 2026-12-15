@@ -5,9 +5,10 @@ import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { markReviewComplete, reviewFingerprint } from '../scripts/claude-hooks.mjs';
-import { ownerContext, updateOwner } from '../scripts/jobs.mjs';
+import { listJobs, ownerContext, updateOwner, withJob } from '../scripts/jobs.mjs';
 import { processIdentity } from '../scripts/process.mjs';
 
 const exec = promisify(execFile);
@@ -275,6 +276,29 @@ test('PreCompact prints session IDs as compaction instructions', async t => {
   assert.match(stdout, /Preserve the following pi-bridge state/u);
   assert.match(stdout, new RegExp(attached, 'u'));
   assert.match(stdout, /pi-bridge session: <id>/u);
+});
+
+test('Interrupt cancels only the main conversation’s foreground turn and keeps the owner open', async t => {
+  const root = await temp(t);
+  const env = { CLAUDE_PLUGIN_DATA: root, PI_BRIDGE_CC_SESSION_ID: owner };
+  const input = {
+    hook_event_name: 'Interrupt', session_id: owner, cwd: root, permission_mode: 'default',
+    transcript_path: join(root, 'transcript.jsonl'), source: 'user', reason: 'stop', via: 'terminal',
+  };
+  await updateOwner({ root, owner, readOnly: true, transcriptPath: input.transcript_path });
+  const before = await ownerContext({ root, owner });
+  const options = { root, owner, operation: 'review', cwd: root, signal: new AbortController().signal };
+  await assert.rejects(withJob(options, async ({ signal }) => {
+    for (const scope of [{ agent_id: 'agent-1' }, { session_id: 'another-owner' }, { session_id: undefined }]) {
+      await runHook('Interrupt', { ...input, ...scope }, env);
+      assert.equal((await listJobs({ root, owner }))[0].status, 'running');
+    }
+    const result = await runHook('Interrupt', { ...input, agent_type: 'reviewer' }, env);
+    assert.deepEqual(result, { code: 0, stdout: '', stderr: '' });
+    await delay(2000, undefined, { signal });
+  }), { name: 'AbortError' });
+  assert.equal((await listJobs({ root, owner }))[0].status, 'cancelled');
+  assert.deepEqual(await ownerContext({ root, owner }), before);
 });
 
 test('SessionEnd ends the owner and removes hook state', async t => {

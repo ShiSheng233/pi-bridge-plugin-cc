@@ -10,12 +10,12 @@ Use the exact session ID provided by the user. If they provide a search descript
 
 Arguments: $ARGUMENTS
 
-Run one Bash call in the current working directory. If the raw arguments include `--background`, remove only that flag and launch the call with Claude Code's `run_in_background: true`; do not wait or poll, tell the user to check `/pi-bridge:status`, and return the command output verbatim when Claude Code reports the background task finished. Otherwise run it in the foreground so the follow-up result is returned.
+Run one Bash call in the current working directory. If the raw arguments include `--background`, pass it to the companion and set Claude Code's `run_in_background: true`. Do not wait or poll. Tell the user to check `/pi-bridge:status` and return the command output verbatim when Claude Code reports the background task finished. Otherwise run it in the foreground so the follow-up result is returned.
 
-Shell-quote all arguments literally. Put the full follow-up text in a single-quoted here-document whose delimiter does not occur on a line of the text. Forward `--model` or `--thinking` only when the user provided them. The companion supports these overrides on resumed generic conversations. Named specialists keep the original launch configuration.
+Shell-quote all arguments literally. Put the full follow-up text in a single-quoted here-document whose delimiter does not occur on a line of the text. Forward `--model` or `--thinking` only when the user provided them. The companion supports these overrides on resumed generic conversations. `--thinking persistent` requires an OMP model that supports it. Named specialists keep the original launch configuration.
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" resume 'SESSION_ID' <<'PI_BRIDGE_FOLLOWUP_EOF'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-bridge-companion.mjs" resume 'SESSION_ID' [--background] [--model 'PROVIDER/ID'] [--thinking LEVEL] <<'PI_BRIDGE_FOLLOWUP_EOF'
 The requested follow-up.
 PI_BRIDGE_FOLLOWUP_EOF
 ```

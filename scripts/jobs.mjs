@@ -50,6 +50,10 @@ export async function updateOwner({ root, owner, transcriptPath, readOnly, sessi
   await Promise.all(writes);
 }
 
+async function jobIds(directory) {
+  return (await entries(directory)).filter(id => sessionId.test(id));
+}
+
 async function loadJob(directory) {
   const raw = await readOptional(join(directory, 'job.json'));
   return raw === undefined ? undefined : JSON.parse(raw);
@@ -59,7 +63,7 @@ export async function listJobs({ root, owner, id }) {
   if (id !== undefined && !sessionId.test(id)) throw new Error('Invalid pi-bridge job ID.');
   if (!owner) return [];
   const paths = join(ownerPath(root, owner), 'jobs');
-  const ids = id ? [id] : (await entries(paths)).filter(name => sessionId.test(name));
+  const ids = id ? [id] : await jobIds(paths);
   const jobs = await Promise.all(ids.map(async id => {
     const directory = join(paths, id);
     const job = await loadJob(directory);
@@ -74,7 +78,7 @@ export async function listJobs({ root, owner, id }) {
   return jobs.filter(Boolean).sort((a, b) => b.startedAt.localeCompare(a.startedAt) || a.id.localeCompare(b.id));
 }
 
-export async function withJob({ root, owner, operation, cwd, signal, onJobStarted }, run) {
+export async function withJob({ root, owner, operation, cwd, background = false, signal, onJobStarted }, run) {
   if (!owner) return run({ signal });
   const parent = ownerPath(root, owner);
   const id = randomUUID();
@@ -83,7 +87,7 @@ export async function withJob({ root, owner, operation, cwd, signal, onJobStarte
   const jobFile = join(directory, 'job.json');
   const cancelFile = join(directory, 'cancel');
   if (await readOptional(ended) !== undefined) throw new Error('This Claude Code session has ended.');
-  const job = { id, operation, cwd, pid: process.pid, identity: await processIdentity(process.pid),
+  const job = { id, operation, cwd, background, pid: process.pid, identity: await processIdentity(process.pid),
     status: 'running', startedAt: new Date().toISOString() };
   await mkdir(directory, { mode: 0o700, recursive: true });
   await atomicWrite(jobFile, JSON.stringify(job));
@@ -91,7 +95,7 @@ export async function withJob({ root, owner, operation, cwd, signal, onJobStarte
   const jobSignal = AbortSignal.any([signal, cancel.signal]);
   async function check() {
     if (await readOptional(cancelFile) !== undefined || await readOptional(ended) !== undefined) {
-      cancel.abort(new Error('pi-bridge job cancelled.'));
+      cancel.abort(new DOMException('pi-bridge job cancelled.', 'AbortError'));
     }
   }
   const timer = setInterval(() => void check().catch(error => cancel.abort(error)), 250);
@@ -151,10 +155,11 @@ export async function reapOrphanJob({ root, owner, jobId }) {
   await stopBackend(join(ownerPath(root, owner), 'jobs', jobId));
 }
 
-export async function cancelJob({ root, owner, id }) {
+export async function cancelJob({ root, owner, id, foregroundOnly = false }) {
   if (!sessionId.test(id ?? '')) throw new Error('Specify a job ID from /pi-bridge:status.');
   const directory = join(ownerPath(root, owner), 'jobs', id);
   const job = await loadJob(directory);
+  if (foregroundOnly && (!job || job.background)) return;
   if (!job) throw new Error(`No job ${id} belongs to this Claude Code session.`);
   if (job.status !== 'running') return { id, status: job.status };
   try {
@@ -171,12 +176,18 @@ export async function cancelJob({ root, owner, id }) {
   return { id, status: 'cancelling' };
 }
 
+export async function interruptOwner({ root, owner }) {
+  // Snapshot the jobs once. Claude can start the next turn while this hook runs.
+  const ids = await jobIds(join(ownerPath(root, owner), 'jobs'));
+  await Promise.all(ids.map(id => cancelJob({ root, owner, id, foregroundOnly: true })));
+}
+
 export async function endOwner({ root, owner }) {
   const directory = ownerPath(root, owner);
   const paths = join(directory, 'jobs');
   await mkdir(directory, { mode: 0o700, recursive: true });
   await writeFile(join(directory, 'ended'), '', { mode: 0o600 });
-  const ids = (await entries(paths)).filter(id => sessionId.test(id));
+  const ids = await jobIds(paths);
   const deadline = Date.now() + 750;
   await Promise.all(ids.map(async id => {
     const jobDirectory = join(paths, id);

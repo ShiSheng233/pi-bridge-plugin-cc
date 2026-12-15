@@ -5,7 +5,7 @@
 // nothing, a JSON decision object, or (PreCompact) plain compaction instructions.
 // State lives under <state-root>/hooks/<owner>/, so sessions, turns and review
 import { atomicWrite, listSessions, sessionId as sessionIdPattern, stateRoot } from './state.mjs';
-import { endOwner, listJobs, ownerContext, updateOwner } from './jobs.mjs';
+import { endOwner, interruptOwner, listJobs, ownerContext, updateOwner } from './jobs.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, appendFile, constants, lstat, mkdir, readFile, readlink, realpath, rm, stat } from 'node:fs/promises';
@@ -264,6 +264,13 @@ async function sessionStart(input) {
   return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: clamp(context.join('\n\n')) } };
 }
 
+async function interrupt(input) {
+  const owner = ownerOf(input.session_id);
+  // Only the main conversation owns the turn. --agent can set agent_type there too.
+  if (!owner || input.agent_id) return;
+  await interruptOwner({ root: hookRoot(), owner });
+}
+
 async function sessionEnd(input) {
   const owner = ownerOf(input.session_id);
   if (!owner) return null;
@@ -497,6 +504,7 @@ async function readInput() {
 
 const handlers = {
   SessionStart: sessionStart,
+  Interrupt: interrupt,
   SessionEnd: sessionEnd,
   PreCompact: preCompact,
   UserPromptSubmit: userPromptSubmit,

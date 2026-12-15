@@ -31,7 +31,8 @@ const usage = `pi-bridge
   review [--backend pi|omp] [--role BACKEND:ROLE] [--base REF] [--adversarial] [--model PROVIDER/ID] [--thinking LEVEL] [--json] <focus.txt
   review-size [--base REF] [--json]
 
-Status, cancel, sessions, resume, task and review accept --state-dir PATH.`;
+Status, cancel, sessions, resume, task and review accept --state-dir PATH.
+For task, resume and review, --background marks work already launched in the background by the host.`;
 
 async function version(binary, signal) {
   try {
@@ -80,20 +81,21 @@ function listingLimit(value, fallback, max = 1000) {
 
 const backendsOptions = { backend: { type: 'string' }, json: { type: 'boolean' } };
 const stateOptions = { 'state-dir': { type: 'string' }, json: { type: 'boolean' } };
-const modelOptions = { model: { type: 'string' }, thinking: { type: 'string' } };
+const runOptions = { ...stateOptions, model: { type: 'string' }, thinking: { type: 'string' }, background: { type: 'boolean' } };
 
 export async function runOperation(operation, args, {
   cwd: directory = process.cwd(), prompt: suppliedPrompt, signal = new AbortController().signal,
   owner = process.env.PI_BRIDGE_CC_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID,
-  readOnly = false, onProgress, onJobStarted,
+  readOnly = false, background = false, onProgress, onJobStarted,
 } = {}) {
   signal.throwIfAborted();
   const cwd = await realpath(directory);
   const input = activeSignal => suppliedPrompt ?? readPrompt(activeSignal);
-  async function job(root, run) {
+  async function job(values, run) {
+    const root = values['state-dir'];
     const ownerState = await ownerContext({ root, owner });
     const forceReadOnly = readOnly || ownerState.readOnly || process.env.PI_BRIDGE_CC_READ_ONLY === '1';
-    return withJob({ root, owner, operation, cwd, signal, onJobStarted }, async active => {
+    return withJob({ root, owner, operation, cwd, signal, onJobStarted, background: background || values.background === true }, async active => {
       const progress = (value, message) => onProgress?.({ progress: value, total: 4, message, jobId: active.id });
       progress(0, `Preparing pi-bridge ${operation}`);
       const lease = { root, owner, jobId: active.id, recover: stale => reapOrphanJob({ root, ...stale }) };
@@ -240,10 +242,9 @@ export async function runOperation(operation, args, {
   }
 
   if (operation === 'resume') {
-    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { ...stateOptions, ...modelOptions } });
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: runOptions });
     if (positionals.length !== 1) throw new Error('Specify one session ID from /pi-bridge:sessions.');
-    const root = values['state-dir'];
-    return job(root, async active => {
+    return job(values, async active => {
       const prompt = await input(active.signal);
       if (!prompt.trim()) throw new Error('Pass the follow-up message on stdin.');
       const result = await withSession({ ...active.lease, id: positionals[0], useSavedTarget: true }, async target => {
@@ -289,7 +290,7 @@ export async function runOperation(operation, args, {
   if (operation !== 'task' && operation !== 'review') throw new Error(`Unknown command ${operation}. Run with --help.`);
   const review = operation === 'review';
   const { values } = parseArgs({ args, options: {
-    ...stateOptions, ...backendsOptions, ...modelOptions, role: { type: 'string' },
+    ...runOptions, ...backendsOptions, role: { type: 'string' },
     ...(review ? { base: { type: 'string' }, adversarial: { type: 'boolean' } } : {
       write: { type: 'boolean' }, resume: { type: 'string' }, 'with-transcript': { type: 'boolean' },
     }),
@@ -305,7 +306,7 @@ export async function runOperation(operation, args, {
   if (!backend && !review && (role || values.resume)) throw new Error('Specify --backend when using task with --role or --resume.');
   if (backend && !supported.includes(backend)) throw new Error(`Unknown backend ${backend}. Choose pi or omp.`);
   const root = values['state-dir'];
-  return job(root, async active => {
+  return job(values, async active => {
     const { signal } = active;
     const request = await input(signal);
     const reviewedFingerprint = review && owner && !values.base ? await reviewFingerprint({ cwd, signal }) : undefined;
