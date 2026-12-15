@@ -16,7 +16,9 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
+import { recordActivity } from "../../activity.mjs";
 
 const RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 const RPC_REPLY_PREFIX = "subagents:rpc:v1:reply:";
@@ -145,6 +147,7 @@ function parsePayload(args) {
   payload.readOnly = value.readOnly === true;
   payload.model = value.model;
   payload.thinking = value.thinking;
+  if (typeof value.activityFile === "string" && path.isAbsolute(value.activityFile)) payload.activityFile = value.activityFile;
   if (value.op === "resume") {
     if (typeof value.runId !== "string" || !value.runId.trim() || value.runId.length > 256 || /[\r\n]/u.test(value.runId)) {
       throw new Error("pi-bridge resume requires a runId.");
@@ -361,12 +364,76 @@ async function launchDetached(guard, method, params) {
   if ("error" in early) throw early.error;
   const runId = pickRunId(early.reply);
   if (!runId) throw new Error(`pi-subagents ${method} returned no run id.`);
-  return runId;
+  return { runId, asyncDir: early.reply.details?.asyncDir };
+}
+
+// Each spawn or resume gets a new directory. Read from byte zero even if the
+// child started before the RPC reply, then drain once more before replying.
+function followActivity(file, runId, asyncDir) {
+  if (!file || typeof asyncDir !== "string" || !path.isAbsolute(asyncDir)) return;
+  const events = path.join(asyncDir, "events.jsonl");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let fd;
+  let streamed = false;
+
+  function consume(line) {
+    let frame;
+    try { frame = JSON.parse(line); } catch { return; }
+    if (frame?.subagentSource !== "child" || frame.subagentRunId !== runId || frame.subagentStepIndex !== 0) return;
+    if (frame.type === "auto_retry_start" || (frame.type === "message_start" && frame.message?.role === "assistant")) {
+      streamed = false;
+    } else if (frame.type === "message_update" && frame.assistantMessageEvent?.type === "text_delta" && frame.assistantMessageEvent.delta) {
+      streamed = true;
+    } else if (frame.type === "message_end" && frame.message?.role === "assistant" && !streamed) {
+      // pi-subagents 0.90 omits message_update from its detached log. Show
+      // visible text blocks when each assistant message finishes, never the
+      // mixed output log (which also contains the prompt and tool results).
+      const content = frame.message.content;
+      if (typeof content === "string") recordActivity(file, { type: "delta", text: content });
+      else if (Array.isArray(content)) {
+        for (const part of content) {
+          if (part?.type === "text") recordActivity(file, { type: "delta", text: part.text });
+        }
+      }
+      return;
+    }
+    recordActivity(file, frame);
+  }
+
+  function drain() {
+    try {
+      fd ??= fs.openSync(events, "r");
+      for (;;) {
+        const size = fs.readSync(fd, buffer);
+        if (!size) break;
+        const lines = decoder.write(buffer.subarray(0, size)).split("\n");
+        lines[0] = pending + lines[0];
+        pending = lines.pop();
+        for (const line of lines) consume(line);
+      }
+    } catch (error) {
+      if (fd === undefined && error.code === "ENOENT") return;
+      clearInterval(timer);
+      timer = undefined;
+      console.error(`pi-bridge: could not follow child activity: ${messageOf(error)}`);
+    }
+  }
+
+  let timer = setInterval(drain, 100);
+  timer.unref?.();
+  return () => {
+    if (timer) drain();
+    clearInterval(timer);
+    if (fd !== undefined) fs.closeSync(fd);
+  };
 }
 
 async function runRetainedRole(payload, pingData) {
   const guard = createAbortGuard(payload.dir, payload.id);
   let runId;
+  let finishActivity;
   const early = new Map();
   const terminal = Promise.withResolvers();
   const output = path.join(payload.dir, `${payload.id}.output`);
@@ -381,14 +448,17 @@ async function runRetainedRole(payload, pingData) {
       : { agent: payload.role, task: payload.task,
           ...(payload.model ? { model: payload.thinking ? `${payload.model}:${payload.thinking}` : payload.model } : {}) };
     const method = payload.op === "resume" ? "resume" : "spawn";
-    runId = await launchDetached(guard, method, { ...target, output, outputMode: "file-only" });
+    const launch = await launchDetached(guard, method, { ...target, output, outputMode: "file-only" });
+    runId = launch.runId;
     activeRunIds.add(runId);
+    if (payload.activityFile) finishActivity = followActivity(payload.activityFile, runId, launch.asyncDir);
     const result = early.get(runId) ?? await withAbort(guard, terminal.promise, () => stopRun(runId));
     return projectAsync(result, output);
   } finally {
     if (runId) activeRunIds.delete(runId);
     offComplete();
     guard.stop();
+    finishActivity?.();
   }
 }
 

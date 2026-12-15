@@ -17,6 +17,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { recordActivity } from '../activity.mjs';
 
 const bridgeExtension = join(dirname(fileURLToPath(import.meta.url)), 'pi', 'bridge.ts');
 const readOnlyTools = 'read,grep,find,ls';
@@ -127,6 +128,9 @@ async function runGeneric(ctx, key) {
       // prompt queues behind it; that run settles first, then ours.
       const expected = state?.isStreaming ? 2 : 1;
       const before = settled.length;
+      if (ctx.activityFile) rpc.onFrame(frame => {
+        if (settled.length === before + expected - 1) recordActivity(ctx.activityFile, frame);
+      });
       const { disposition } = await rpc.command('prompt', {
         message: `${delegatedHeader}\n\n${ctx.prompt}`,
         ...(state?.isStreaming ? { streamingBehavior: 'followUp' } : {}),
@@ -181,6 +185,7 @@ async function runNamed(ctx, key, token) {
     readOnly: ctx.readOnly === true,
     model: ctx.model,
     thinking: ctx.thinking,
+    ...(ctx.activityFile ? { activityFile: ctx.activityFile } : {}),
     ...(token?.runId ? { runId: token.runId } : {}),
   };
   const abortFile = join(bridgeDir, `${id}.abort`);
