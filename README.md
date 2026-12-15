@@ -34,19 +34,39 @@ Set these pi-bridge options in Claude Code's `/config`, then run `/reload-plugin
 
 | Option | Default | Behavior |
 | --- | --- | --- |
+| **Subagent execution** (`agent_execution`) | `auto` | `auto` uses the direct route when Claude Code exposes the required Mods APIs. `wrapper` keeps the Claude subagent that runs the companion. `direct` requires direct execution and instructs the wrapper to report unavailability if the mod did not load. |
 | **Default backend** (`default_backend`) | `auto` | Use `pi`, `omp`, or automatic detection for new tasks and reviews. Auto prefers Pi when available and falls back to OMP. MCP tasks can ask the caller to choose when using auto. An explicit backend or role takes precedence. Continuing a conversation uses its saved backend. |
 | **Review execution** (`review_execution`) | `ask` | Choose `wait` or `background` to set the default review execution mode. `ask` prompts in `/pi-bridge:review` and waits in the MCP tool. Explicit `--wait`, `--background`, or MCP `background` values take precedence. |
 
 ## Delegate
 
 - Ask Claude to use `pi-bridge:pi` or `pi-bridge:omp`, or type `@agent-pi-bridge:pi` or `@agent-pi-bridge:omp`.
-- Delegate the goal, constraints and relevant files. Investigation uses a restricted read-only tool set. Ask for implementation explicitly to enable the backend's normal tools.
-- To continue, ask Claude to follow up with the same agent. The wrapper uses the earlier `pi-bridge session` ID. If several runs match, provide the ID from the desired result. A continuation keeps its original worktree, backend, role and write mode.
+- Delegate the goal, constraints and relevant files. Prefix the agent prompt with `--write` for authorized changes. Investigation uses a restricted read-only tool set.
+- To continue, ask Claude to use `SendMessage` with the same agent ID. A direct agent resumes its own backend conversation within that Claude session. A continuation keeps the original worktree, backend, role and write mode. Use `/pi-bridge:resume ID` to continue by ID across sessions or execution modes.
 - Claude Code owns background execution and cancellation. Use `/pi-bridge:status` to see jobs for the current Claude conversation and `/pi-bridge:cancel JOB_ID` to stop one. Job IDs identify runs. Session IDs identify resumable backend conversations.
 - Use `--background` on `/pi-bridge:review`, `/pi-bridge:task`, or `/pi-bridge:resume` to launch a native background Bash job. In Claude Code 2.1.334, `status`, `cancel`, and `sessions` can run directly without a model turn when plugin mods are enabled.
 - On Claude Code 2.1.335 or later, interrupting the conversation cancels its foreground bridge jobs. Explicit background jobs continue until completion, cancellation, or session end.
 - Use `/pi-bridge:task --with-transcript` to include a recent excerpt of the active Claude Code conversation in the backend prompt. This opt-in forwards user and assistant text and text tool results. The selected backend provider receives the excerpt with the task.
 - Plan mode restricts bridge tasks and continuations to read-only tools. A writable named OMP conversation must be resumed outside plan mode or replaced by a new read-only task.
+
+### Direct subagents
+
+With Mods enabled, Claude Code can send a `pi-bridge:pi`, `pi-bridge:omp` or imported specialist assignment straight to the companion. Claude still dispatches the Agent and receives its answer. The subagent skips its own Claude model request. Its Bash tool runs the companion under Claude Code's permission checks. The backend uses its own tools and credentials.
+
+In interactive Claude Code, each running agent has a card above the prompt. It streams the latest lines of visible assistant text and shows recent tool calls, their status and file paths when available. The card resets the preview when a new assistant message starts. After completion, the Agent row keeps a tool summary. Expand the transcript to see up to eight recent calls. Tool arguments, results and thinking blocks are excluded from the progress feed.
+
+Pi and OMP stream text as the backend supplies it. Detached Pi specialists using `pi-subagents` 0.90.0 report text at the end of each assistant message. The parent conversation and headless `claude -p` runs receive the final backend answer and any resumable session ID once, without intermediate drafts.
+
+For example, use this prompt with `pi-bridge:omp` to select a specialist without importing it.
+
+```text
+--role reviewer --thinking high --model PROVIDER/ID
+Check whether cancelling a task also stops its child processes.
+```
+
+Put options before the assignment. Only a leading `--write` enables writes on a new direct task. `--with-transcript`, `--model` and `--thinking` apply to one message. Use `--` before literal text that starts with a flag. Follow-ups use the saved role automatically. Refresh older imported agents with `/pi-bridge:agents refresh` to update their descriptions.
+
+The direct route uses `agent.spawn`, `turn.step` and `$.agent.call` (tested with Claude Code 2.1.347). With Mods disabled, Claude Code itself starts the wrapper, so even `direct` cannot prevent that initial Claude request. A denied or failed direct call returns the error without retrying through the wrapper.
 
 ## Find and resume a conversation
 
