@@ -66,18 +66,30 @@ function mainSession(AgentRegistry) {
 	return ref.session;
 }
 
-/** Force synchronous `task` execution for the duration of one dispatch. */
-function forceSyncTask(session, cfgAsyncEnabled) {
-	const hadOverride = session.settings.hasRuntimeOverride?.(cfgAsyncEnabled) === true;
-	const previous = hadOverride ? session.settings.rawValue(cfgAsyncEnabled) : undefined;
-	session.settings.writeValue(cfgAsyncEnabled, false, "override");
-	return () => {
-		try {
-			if (hadOverride) session.settings.writeValue(cfgAsyncEnabled, previous, "override");
-			else session.settings.clearOverrideValue(cfgAsyncEnabled);
-		} catch {
-			// Best effort: the process is short-lived and owned by the adapter.
-		}
+/** Claim this job's delivery so completion cannot start another turn on the parent. */
+export async function taskResult(session, result, role, registry) {
+	const single = result?.details?.results?.[0];
+	const jobId = result?.details?.async?.jobId;
+	if (single) return single;
+	if (!jobId) {
+		const reason = result?.content?.find(part => part.type === "text")?.text;
+		throw new Error(reason || `pi-bridge: OMP returned no result for ${role}`);
+	}
+	const manager = session.asyncJobManager;
+	const job = manager?.getJob(jobId);
+	if (!job?.promise || !job.agentId) throw new Error(`pi-bridge: OMP task ${jobId} is unavailable`);
+	manager.acknowledgeDeliveries([jobId]);
+	await job.promise;
+	manager.consumeJobResults([jobId]);
+	if (job.status !== "completed") {
+		throw new Error(`OMP task ${jobId} ${job.status}: ${job.errorText || job.resultText || role}`);
+	}
+	// The job id can have a collision suffix. Only the agent id identifies the
+	// persisted child. Its artifact contains the full answer without delivery hints.
+	const outputPath = registry.get(job.agentId)?.history?.outputPath;
+	return {
+		id: job.agentId, agent: role, exitCode: 0, structuredOutput: job.structured,
+		output: job.resultText, outputPath, truncated: Boolean(outputPath && job.structured?.data === undefined),
 	};
 }
 
@@ -99,7 +111,6 @@ function engageReadOnly(session, planPath) {
 
 async function runNamed(session, request, modules) {
 	const { AgentRegistry } = modules;
-	const restoreSync = modules.cfgAsyncEnabled ? forceSyncTask(session, modules.cfgAsyncEnabled) : undefined;
 	let previousPlan;
 	try {
 		if (request.readOnly) previousPlan = engageReadOnly(session, request.planPath);
@@ -117,14 +128,10 @@ async function runNamed(session, request, modules) {
 			undefined,
 			{ settings: session.settings, toolNames: session.getActiveToolNames() },
 		);
-		const single = result?.details?.results?.[0];
+		const registry = AgentRegistry.global();
+		const single = await taskResult(session, result, request.role, registry);
 		const summary = result?.content?.find?.(part => part?.type === "text")?.text;
-		if (!single) {
-			throw new Error(
-				`pi-bridge: native task dispatch returned no subagent result (it likely ran asynchronously).\n\n${summary ?? ""}`,
-			);
-		}
-		const child = modules.AgentRegistry.global().get(single.id ?? "");
+		const child = registry.get(single.id ?? "");
 		const agentTools = child?.session?.getActiveToolNames?.() ?? null;
 		return {
 			single,
@@ -136,7 +143,6 @@ async function runNamed(session, request, modules) {
 			sessionFile: session.sessionManager?.getSessionFile?.() ?? null,
 		};
 	} finally {
-		restoreSync?.();
 		if (request.readOnly) session.setPlanModeState?.(previousPlan);
 	}
 }
@@ -208,11 +214,24 @@ async function listRoles(ctx, request, modules) {
 			disabled = [];
 		}
 	}
+	const overrides = modules.cfgTaskAgentModelOverrides?.get(session.settings) ?? {};
+	function roleModels(agent) {
+		const settingsOverride = Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined;
+		if (modules.resolveEffectiveAgentModelSelection) {
+			const { source, patterns } = modules.resolveEffectiveAgentModelSelection({
+				settingsOverride, agentModel: agent.model, settings: session.settings,
+			});
+			return source ? patterns : [];
+		}
+		const model = settingsOverride ?? agent.model;
+		return Array.isArray(model) ? model : model ? [model] : [];
+	}
 	const roles = discovery.agents.map(agent => ({
 		name: agent.name,
 		description: agent.description,
 		source: agent.source,
 		filePath: agent.filePath,
+		models: roleModels(agent),
 		...(agent.tools ? { tools: [...agent.tools] } : {}),
 		...(disabled.includes(agent.name) ? { disabled: true } : {}),
 	}));
@@ -244,15 +263,21 @@ export default function pi(api) {
 				if (request.op === "list") {
 					modules.discoverAgents = (await import("@oh-my-pi/pi-coding-agent/task")).discoverAgents;
 					try {
-						modules.cfgTaskDisabledAgents = (await import("@oh-my-pi/pi-coding-agent/task/settings"))
-							.cfgTaskDisabledAgents;
+						const settings = await import("@oh-my-pi/pi-coding-agent/task/settings");
+						modules.cfgTaskDisabledAgents = settings.cfgTaskDisabledAgents;
+						modules.cfgTaskAgentModelOverrides = settings.cfgTaskAgentModelOverrides;
 					} catch {
 						modules.cfgTaskDisabledAgents = undefined;
+					}
+					try {
+						const resolver = await import("@oh-my-pi/pi-coding-agent/config/model-resolver");
+						modules.resolveEffectiveAgentModelSelection = resolver.resolveEffectiveAgentModelSelection;
+					} catch {
+						// Older bundles expose only the configured selectors.
 					}
 					Object.assign(response, await listRoles(request.ctx ?? {}, request, modules));
 					response.ok = true;
 				} else if (request.op === "run") {
-					modules.cfgAsyncEnabled = (await import("@oh-my-pi/pi-coding-agent/tools/settings")).cfgAsyncEnabled;
 					const session = mainSession(AgentRegistry);
 					// The root session is what a later invocation resumes; a session that only
 					// ran a bridge command never prompted the agent, so materialize its file now.

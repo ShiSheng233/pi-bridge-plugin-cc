@@ -111,10 +111,18 @@ export async function runOperation(operation, args, {
         onSpawn: activity.onBackend, abortGrace: activity.abortGrace }, rpc => {
         if (onProgress) {
           let events = 0;
+          let updates = 0;
           rpc.onFrame(frame => {
-            if ((frame.type === 'agent_start' || frame.type === 'tool_execution_start') && events < 10) {
-              activity.progress?.(2 + ++events / 10, `${backend} is working`);
+            let message;
+            if (backend === 'omp' && frame.type === 'advisor_catchup_start') {
+              message = `Waiting for OMP advisor review${frame.advisors?.length ? ` (${frame.advisors.join(', ')})` : ''}`;
+            } else if (backend === 'omp' && frame.type === 'advisor_catchup_end') {
+              message = 'OMP advisor wait ended';
+            } else if ((frame.type === 'agent_start' || frame.type === 'tool_execution_start') && events < 10) {
+              events++;
+              message = `${backend} is working`;
             }
+            if (message) activity.progress?.(3 - 1 / (++updates + 1), message);
           });
         }
         return override ? withModelOverride(rpc, { ...override, signal: innerSignal }, () => callback(rpc)) : callback(rpc);

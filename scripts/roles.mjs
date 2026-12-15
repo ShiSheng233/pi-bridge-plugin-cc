@@ -70,6 +70,7 @@ function unavailable(role) {
 
 function formatRole(backend, role) {
   const tags = [role.source, unavailable(role) ? 'unavailable' : role.readOnly === false ? 'write mode only' : null].filter(Boolean);
+  if (role.models?.length) tags.push(`models: ${role.models.join(' → ')}`);
   return `  ${backend}:${role.name}${tags.length ? ` [${tags.join(', ')}]` : ''}${role.description ? ` — ${role.description.replace(/\s+/gu, ' ')}` : ''}`;
 }
 

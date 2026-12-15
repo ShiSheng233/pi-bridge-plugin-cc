@@ -55,7 +55,7 @@ export async function run(ctx) {
 	return runGeneric(ctx);
 }
 
-/** @returns {Promise<{roles: Array<{name: string, description: string, source?: string}>, detail?: string}>} */
+/** @returns {Promise<{roles: Array<{name: string, description: string, source?: string, models: string[]}>, detail?: string}>} */
 export async function list(ctx) {
 	if (!ctx || typeof ctx !== "object") throw new TypeError("omp backend: ctx is required");
 	if (typeof ctx.cwd !== "string" || !ctx.cwd) throw new TypeError("omp backend: ctx.cwd is required");
