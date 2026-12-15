@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { modelCatalog, selectionFor, withModelOverride } from './models.mjs';
+import { formatModel, modelCatalog, selectionFor, withModelOverride } from './models.mjs';
 import { markReviewComplete, reviewFingerprint } from './claude-hooks.mjs';
 import { cancelJob, listJobs, ownerContext, reapOrphanJob, withJob } from './jobs.mjs';
 import { getReview, getReviewSize } from './review.mjs';
@@ -256,7 +256,7 @@ export async function runOperation(operation, args, {
       options: { json: { type: 'boolean' }, limit: { type: 'string' } } });
     const backends = supported.includes(positionals[0]) ? [positionals.shift()] : supported;
     const query = positionals.join(' ').trim();
-    if (!query) throw new Error('Enter a model name, ID, or provider to search. Example: /pi-bridge:models omp sonnet');
+    if (!query) throw new Error('Enter a model name, ID, Pi label, or provider to search. Example: /pi-bridge:models omp sonnet');
     const limit = listingLimit(values.limit, 20, 50);
     const catalogs = await Promise.all(backends.map(async backend => {
       try {
@@ -274,7 +274,7 @@ export async function runOperation(operation, args, {
     return catalogs.map(({ backend, count, models, error }) => {
       if (error) return `${backend}: ${error}`;
       return [`${backend}: ${count} matching model(s)${count > models.length ? ` (showing ${models.length})` : ''}`,
-        ...models.map(item => `  ${item.id}${item.thinking?.length ? ` [${item.thinking.join(', ')}]` : item.reasoning ? ' [thinking]' : ''}`)].join('\n');
+        ...models.map(item => `  ${formatModel(item)}`)].join('\n');
     }).join('\n\n');
   }
 

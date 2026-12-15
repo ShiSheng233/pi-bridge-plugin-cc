@@ -1,4 +1,5 @@
 const commonLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const ompLevels = [...commonLevels, 'persistent', 'auto'];
 
 export function modelSelector(model) {
   return `${model.provider}/${model.id}`;
@@ -9,10 +10,29 @@ export function selectionFor(backend, { model, thinking }) {
     throw new Error('--model requires an exact provider/model-id from /pi-bridge:models. Use --thinking separately.');
   }
   if (thinking === 'inherit') return { model, thinking: undefined };
-  if (thinking !== undefined && !commonLevels.includes(thinking) && !(backend === 'omp' && thinking === 'auto')) {
-    throw new Error(`Unsupported ${backend} thinking level: ${thinking}. Choose ${['inherit', ...commonLevels, ...(backend === 'omp' ? ['auto'] : [])].join(', ')}.`);
+  const levels = backend === 'omp' ? ompLevels : commonLevels;
+  if (thinking !== undefined && !levels.includes(thinking)) {
+    throw new Error(`Unsupported ${backend} thinking level: ${thinking}. Choose inherit, ${levels.join(', ')}.`);
   }
   return { model, thinking };
+}
+
+// Pi's get_available_thinking_levels covers only the active model. Apply the same
+// getSupportedThinkingLevels rules (pi-ai 1.10.0, models.ts) to the catalog snapshot.
+function piThinkingLevels({ reasoning, thinkingLevelMap }) {
+  if (!reasoning) return ['off'];
+  return commonLevels.filter(level => {
+    const mapped = thinkingLevelMap?.[level];
+    if (mapped === null) return false;
+    if (level === 'xhigh' || level === 'max') return mapped !== undefined;
+    return true;
+  });
+}
+
+export function formatModel({ id, label, thinking, reasoning }) {
+  const title = label ? `${id} · ${label}` : id;
+  if (!thinking) return reasoning ? `${title} [thinking]` : title;
+  return thinking.some(level => level !== 'off') ? `${title} [${thinking.join(', ')}]` : title;
 }
 
 export async function modelCatalog(rpc, backend, query, limit) {
@@ -22,15 +42,28 @@ export async function modelCatalog(rpc, backend, query, limit) {
       reasoning: item.thinking?.some(level => level !== 'off' && level !== 'auto') ?? false, thinking: item.thinking })) };
   }
   const { models } = await rpc.command('get_available_models');
-  const matches = models.map(item => ({ id: modelSelector(item), name: item.name, reasoning: item.reasoning === true }))
-    .filter(item => `${item.id} ${item.name ?? ''}`.toLowerCase().includes(query.toLowerCase()))
-    .sort((left, right) => left.id.localeCompare(right.id));
-  return { count: matches.length, models: matches.slice(0, limit) };
+  const term = query.toLowerCase();
+  const matches = [];
+  for (const item of models) {
+    const id = modelSelector(item);
+    if (`${id} ${item.name ?? ''} ${item.label ?? ''}`.toLowerCase().includes(term)) matches.push({ id, item });
+  }
+  matches.sort((a, b) => (a.item.rank ?? 0) - (b.item.rank ?? 0) || a.id.localeCompare(b.id));
+  return { count: matches.length, models: matches.slice(0, limit).map(({ id, item }) => ({
+    id, name: item.name, label: item.label, rank: item.rank,
+    reasoning: item.reasoning === true, thinking: piThinkingLevels(item),
+  })) };
+}
+
+function configuredLevel(state) {
+  // OMP resolves auto to a concrete thinkingLevel. Older RPCs and Pi only report that field.
+  return state.configuredThinkingLevel ?? state.thinkingLevel;
 }
 
 export async function withModelOverride(rpc, { model, thinking, signal }, run) {
   if (model === undefined && thinking === undefined) return run();
   const previous = await rpc.command('get_state');
+  const previousLevel = configuredLevel(previous);
   let changed = false;
   try {
     if (model !== undefined) {
@@ -42,9 +75,9 @@ export async function withModelOverride(rpc, { model, thinking, signal }, run) {
     if (thinking !== undefined) {
       await rpc.command('set_thinking_level', { level: thinking });
       changed = true;
-      const state = await rpc.command('get_state');
-      if (state.thinkingLevel !== thinking) {
-        throw new Error(`Requested thinking level ${thinking} resolved to ${state.thinkingLevel ?? 'an unknown level'} for ${model ?? 'the active model'}.`);
+      const resolved = configuredLevel(await rpc.command('get_state'));
+      if (resolved !== thinking) {
+        throw new Error(`Requested thinking level ${thinking} resolved to ${resolved ?? 'an unknown level'} for ${model ?? 'the active model'}.`);
       }
     }
     return await run();
@@ -53,8 +86,8 @@ export async function withModelOverride(rpc, { model, thinking, signal }, run) {
       if (model !== undefined && previous.model) {
         await rpc.command('set_model', { provider: previous.model.provider, modelId: previous.model.id });
       }
-      if (previous.thinkingLevel !== undefined) {
-        await rpc.command('set_thinking_level', { level: previous.thinkingLevel });
+      if (previousLevel !== undefined) {
+        await rpc.command('set_thinking_level', { level: previousLevel });
       }
     }
   }
