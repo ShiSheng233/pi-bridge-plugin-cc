@@ -19,6 +19,23 @@ async function readOptional(path) {
   }
 }
 
+export async function agentSession({ root, owner, agentId, resume }) {
+  const directory = join(ownerPath(root, owner), 'agents');
+  const path = join(directory, createHash('sha256').update(agentId).digest('hex'));
+  const id = await readOptional(path);
+  if (resume && !id) throw new Error('This agent has no saved pi-bridge conversation. Start a new task or use /pi-bridge:resume with a session ID.');
+  if (!resume && id) throw new Error('This agent already has a saved pi-bridge conversation.');
+  return {
+    id,
+    async save(next) {
+      if (next === id) return;
+      if (!next) return unlink(path);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await atomicWrite(path, next);
+    },
+  };
+}
+
 async function entries(path) {
   return readdir(path).catch(error => {
     if (error.code === 'ENOENT') return [];

@@ -86,7 +86,7 @@ const runOptions = { ...stateOptions, model: { type: 'string' }, thinking: { typ
 export async function runOperation(operation, args, {
   cwd: directory = process.cwd(), prompt: suppliedPrompt, signal = new AbortController().signal,
   owner = process.env.PI_BRIDGE_CC_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID,
-  readOnly = false, background = false, onProgress, onJobStarted,
+  readOnly = false, background = false, onProgress, onJobStarted, nativeResume = false, activityFile,
 } = {}) {
   signal.throwIfAborted();
   const cwd = await realpath(directory);
@@ -145,7 +145,7 @@ export async function runOperation(operation, args, {
     progress(2, `Running ${backend}${role ? `:${role}` : ''}`);
     const ctx = context(backend, stateDir, signal, workspace, role ? undefined : { model, thinking },
       backend === 'pi' && role ? { ...active, abortGrace: 5500 } : active);
-    return adapter.run({ ...ctx, prompt, role, readOnly: Boolean(readOnly || forceReadOnly), resumeToken, model, thinking });
+    return adapter.run({ ...ctx, prompt, role, readOnly: Boolean(readOnly || forceReadOnly), resumeToken, model, thinking, activityFile });
   }
 
   async function list(backend) {
@@ -322,8 +322,14 @@ export async function runOperation(operation, args, {
     const readOnly = !values.write || Boolean(!values.resume && active.forceReadOnly);
     const title = review ? `Review${values.base ? ` against ${values.base}` : ''}${values.adversarial ? ' (adversarial)' : ''}`
       : prompt.trim().split(/\r?\n/u, 1)[0].slice(0, 100).replace(/[\p{Cc}]/gu, ' ');
-    const result = await withSession({ ...active.lease, id: values.resume, cwd, backend, role, readOnly, title },
-      target => runSession(target, delegatedPrompt, values, active));
+    const result = await withSession({ ...active.lease, id: values.resume, cwd, backend, role, readOnly, title,
+      useSavedTarget: nativeResume }, target => {
+      if (nativeResume && (target.cwd !== cwd || target.backend !== backend || (role && target.role !== role) ||
+          (values.write && target.readOnly))) {
+        throw new Error('A follow-up must keep the original worktree, backend, role and write mode.');
+      }
+      return runSession(target, delegatedPrompt, values, active);
+    });
     await active.onSession?.(result.id);
     if (reviewedFingerprint) await markReviewComplete({ root, owner, cwd, signal, reviewedFingerprint });
     return resultText(result, values.json);
@@ -375,6 +381,12 @@ async function cli() {
   process.stdout.on('error', stop);
   process.stdout.once('close', stop);
   try {
+    if (operation === 'wait-native' || (operation === 'task' && args[0] === '--native')) {
+      const { runNative, waitNative } = await import('./native.mjs');
+      if (operation === 'wait-native') await waitNative(args[0], controller.signal);
+      else await runNative(args[1], args.slice(2), controller, runOperation);
+      return;
+    }
     if (operation === 'quick') {
       if (args.length !== 1 || !quickOperations.has(args[0])) throw new Error('Invalid quick command.');
       [operation] = args;
